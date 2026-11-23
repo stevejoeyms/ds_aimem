@@ -53,8 +53,9 @@ def rebuild(conn: sqlite3.Connection) -> dict:
             "SELECT * FROM memory WHERE status IN ('active','superseded')").fetchall():
         kind = PRED_KIND.get(r["predicate"], "fact")
         name = amap.get(r["value"], r["value"])
-        nid = _node(conn, kind, clip(name, 80),
-                    {"scope": r["scope"], "predicate": r["predicate"]}, now)
+        attrs = {"scope": r["scope"], "predicate": r["predicate"],
+                 "src": "llm" if r["extractor_version"] else "rules"}
+        nid = _node(conn, kind, clip(name, 80), attrs, now)
         _edge(conn, "user", nid, r["predicate"], valid_from=r["valid_from"],
               valid_to=r["valid_to"], status=r["status"],
               memory_id=r["memory_id"], updated_at=now)
@@ -130,34 +131,86 @@ def _to_gv(nodes: list, edges: list) -> str:
     return "\n".join(lines)
 
 
+KIND_ORDER = ["person", "identity", "preference", "decision", "fact", "event",
+              "project", "tool", "other"]
+KIND_LABEL = {"person": "人", "identity": "身份", "preference": "偏好",
+              "decision": "决策", "fact": "事实", "event": "事件",
+              "project": "项目", "tool": "工具", "other": "其他"}
+LLM_STROKE = "#e65100"
+
+
+def _xml_attr(s) -> str:
+    """XML 属性值转义。saxutils.escape 默认不转义引号，value 含 " 会产生非法 XML。"""
+    return xml_escape(str(s), {'"': "&quot;", ">": "&gt;"})
+
+
+def _node_src(n) -> str:
+    try:
+        a = n["attrs"]
+        a = json.loads(a) if isinstance(a, str) else (a or {})
+        return a.get("src", "") if isinstance(a, dict) else ""
+    except Exception:
+        return ""
+
+
 def _to_drawio(nodes: list, edges: list) -> str:
-    kinds: list = []
+    """分带网格布局：user 枢纽居顶；其余节点按 kind 分带、带内每行 12 个自动换行。
+    带标题即谓词分组（故边不重复打标签，.gv 里保留边标签）；LLM 提取节点橙色粗边。"""
+    by_kind: dict = {}
     for n in nodes:
-        if n["kind"] not in kinds:
-            kinds.append(n["kind"])
-    col = {k: 40 + i * 240 for i, k in enumerate(kinds)}
-    y: dict = {}
+        by_kind.setdefault(n["kind"], []).append(n)
+    persons = by_kind.pop("person", [])
+    order = [k for k in KIND_ORDER if k in by_kind] + \
+            sorted(k for k in by_kind if k not in KIND_ORDER)
+    per_row, box_w, box_h = 12, 200, 60
+    pitch_x, pitch_y, margin = 230, 90, 40
+    width = margin * 2 + per_row * pitch_x - (pitch_x - box_w)
     cells = []
-    for n in nodes:
-        i = y.get(n["kind"], 0)
-        y[n["kind"]] = i + 1
-        fill = KIND_COLOR.get(n["kind"], "#eeeeee")
-        if n["kind"] == "person":
-            style = "ellipse;whiteSpace=wrap;html=1;fillColor=%s;" % fill
-        else:
-            style = "rounded=1;whiteSpace=wrap;html=1;fillColor=%s;" % fill
+    y = margin
+    if persons:
+        p = persons[0]
         cells.append(
-            '<mxCell id="%s" value="%s" style="%s" vertex="1" parent="1">'
-            '<mxGeometry x="%d" y="%d" width="200" height="60" as="geometry"/>'
-            '</mxCell>'
-            % (n["node_id"], xml_escape(clip(n["name"], 60)), style,
-               col.get(n["kind"], 40), 40 + i * 80))
+            '<mxCell id="%s" value="%s" style="ellipse;whiteSpace=wrap;html=1;'
+            'fillColor=%s;strokeWidth=3;fontSize=14;fontStyle=1;" vertex="1" parent="1">'
+            '<mxGeometry x="%d" y="%d" width="180" height="70" as="geometry"/></mxCell>'
+            % (p["node_id"], _xml_attr(p["name"]),
+               KIND_COLOR.get("person", "#cfe8ff"), (width - 180) // 2, y))
+        y += 110
+    cells.append(
+        '<mxCell id="legend" value="橙色粗边 = LLM 提取节点 · 普通边框 = 规则提取节点"'
+        ' style="text;html=1;fontSize=13;fontColor=#666666;align=left;" vertex="1" parent="1">'
+        '<mxGeometry x="%d" y="%d" width="480" height="26" as="geometry"/></mxCell>'
+        % (margin, y))
+    y += 40
+    for kind in order:
+        ns = sorted(by_kind[kind], key=lambda n: n["name"])
+        cells.append(
+            '<mxCell id="band-%s" value="%s（%d）" style="text;html=1;fontSize=16;'
+            'fontStyle=1;align=left;" vertex="1" parent="1">'
+            '<mxGeometry x="%d" y="%d" width="%d" height="30" as="geometry"/></mxCell>'
+            % (kind, _xml_attr(KIND_LABEL.get(kind, kind)), len(ns),
+               margin, y, width - 2 * margin))
+        y += 42
+        for i, n in enumerate(ns):
+            stroke = ("strokeColor=%s;strokeWidth=2;" % LLM_STROKE
+                      if _node_src(n) == "llm" else "")
+            style = ("rounded=1;whiteSpace=wrap;html=1;fillColor=%s;%sfontSize=11;"
+                     % (KIND_COLOR.get(kind, "#eeeeee"), stroke))
+            cells.append(
+                '<mxCell id="%s" value="%s" style="%s" vertex="1" parent="1">'
+                '<mxGeometry x="%d" y="%d" width="%d" height="%d" as="geometry"/>'
+                '</mxCell>'
+                % (n["node_id"], _xml_attr(clip(n["name"], 56)), style,
+                   margin + (i % per_row) * pitch_x,
+                   y + (i // per_row) * pitch_y, box_w, box_h))
+        y += ((len(ns) + per_row - 1) // per_row) * pitch_y + 30
     for e in edges:
         cells.append(
-            '<mxCell id="%s" value="%s" style="edgeStyle=orthogonalEdgeStyle;'
-            'rounded=1;html=1;" edge="1" parent="1" source="%s" target="%s">'
+            '<mxCell id="%s" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;'
+            'strokeColor=#999999;endArrow=blockThin;" edge="1" parent="1"'
+            ' source="%s" target="%s">'
             '<mxGeometry relative="1" as="geometry"/></mxCell>'
-            % (e["edge_id"], xml_escape(e["rel"]), e["src"], e["dst"]))
+            % (e["edge_id"], e["src"], e["dst"]))
     return ('<mxfile><diagram name="aimem"><mxGraphModel><root>'
             '<mxCell id="0"/><mxCell id="1" parent="0"/>'
             + "".join(cells) +

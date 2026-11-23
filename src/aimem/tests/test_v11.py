@@ -267,6 +267,9 @@ class GraphExportTest(unittest.TestCase):
                          source_type="claude_code", status="active")
         store.add_memory(predicate="事实", value="负责记忆系统",
                          source_type="codex", status="active", scope="proj-x")
+        store.add_memory(predicate="决策", value='他说"用SQLite"且a<b',
+                         source_type="llm:glm-5.3-flash", status="active",
+                         extractor_version="glm-5.3-flash")
         graph.rebuild(conn)
         gv = graph.export(conn, str(Path(tmp) / "g.gv"), fmt="gv")
         self.assertIn("digraph", Path(gv).read_text(encoding="utf-8"))
@@ -275,6 +278,15 @@ class GraphExportTest(unittest.TestCase):
         self.assertIn("mxfile", text)
         self.assertIn("喜欢深色主题", text)
         self.assertIn("proj-x", text)
+        # 引号/尖括号必须转义成合法 XML（回归：曾因 value 含 " 解析失败）
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(text)
+        vals = [c.get("value", "") for c in root.iter("mxCell")]
+        self.assertTrue(any("用SQLite" in v for v in vals))
+        # LLM 来源节点带橙色粗边标记，分带标题存在
+        self.assertTrue(any("strokeColor=#e65100" in (c.get("style") or "")
+                            for c in root.iter("mxCell")))
+        self.assertTrue(any(v.startswith("偏好（") for v in vals))
 
 
 class EmbedFuseTest(unittest.TestCase):
