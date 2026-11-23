@@ -65,6 +65,8 @@ def main(argv=None) -> int:
     p.add_argument("--limit", type=int, default=30)
     p.add_argument("--resolve", nargs=2, metavar=("ID_A", "ID_B"),
                    help="标记一对矛盾已解决（错误方请另行 retract）")
+    p.add_argument("--triage", action="store_true",
+                   help="LLM 辅助初筛：自动解决不同维度的共存对（不撤回任何事实）")
     p = rsub.add_parser("batch", help="按 batch_id 整批撤回（提取器出错时纠错）")
     p.add_argument("--id", required=True, help="batch_id（见 memory.batch_id）")
     p.add_argument("--action", default="retract", choices=["retract"])
@@ -220,6 +222,18 @@ def main(argv=None) -> int:
             print("promoted %d" % n)
             return 0
         if args.rop == "conflicts":
+            if args.triage:
+                from . import scheduler as sched_mod
+                out = sched_mod.triage_conflicts(cfg, conn)
+                print("初筛 %d 对：自动解决 %d（不同维度共存），保留 %d，失败 %d"
+                      % (out["triaged"], out["auto_resolved"],
+                         len(out["kept_pending"]), out["errors"]))
+                for k in out["kept_pending"]:
+                    print("  [保留 %s] %s  |  %s  (%s)"
+                          % (k["verdict"], k["values"][0], k["values"][1],
+                             "/".join(str(x) for x in k["dimensions"] if x)))
+                if not out["kept_pending"] and out["triaged"]:
+                    print("（无真矛盾，全部为不同维度共存）")
             if args.resolve:
                 cur = conn.execute(
                     "UPDATE conflict SET resolved=1 WHERE memory_id_a=? AND memory_id_b=?",

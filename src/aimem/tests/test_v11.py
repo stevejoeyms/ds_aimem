@@ -255,6 +255,56 @@ class ConflictAndBatchTest(unittest.TestCase):
             " AND status='active'").fetchone()[0], 0)
 
 
+class ConflictTriageTest(unittest.TestCase):
+    def test_triage_coexist_vs_contradict(self):
+        """LLM 初筛：不同维度共存对自动解决；同维度真矛盾保留；事实永不被撤回。"""
+        from aimem import scheduler, llm
+        tmp = tempfile.mkdtemp()
+        cfg = make_cfg(tmp)
+        conn = connect(cfg.db_path)
+        init_db(conn)
+        store = MemoryStore(conn)
+        store.add_memory(predicate="身份", value="名叫维立",
+                         source_type="x", status="active", scope="s")
+        store.add_memory(predicate="身份", value="在德勤工作",
+                         source_type="x", status="active", scope="s")
+        store.add_memory(predicate="身份", value="名叫Joey",
+                         source_type="x", status="active", scope="s")
+        ids = [r["memory_id"] for r in
+               conn.execute("SELECT memory_id FROM memory ORDER BY memory_id")]
+        pairs = [tuple(sorted([ids[0], ids[1]])), tuple(sorted([ids[0], ids[2]]))]
+        for a, b in pairs:
+            conn.execute(
+                "INSERT INTO conflict(memory_id_a, memory_id_b, predicate, scope,"
+                " detected_at) VALUES(?,?,?,?,?)",
+                (a, b, "身份", "s", "2026-01-01T00:00:00+00:00"))
+        conn.commit()
+        calls = {"n": 0}
+
+        def fake_chat(llm_cfg, messages, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ('{"same_dimension": false, "dimension_a": "姓名",'
+                        ' "dimension_b": "雇主", "verdict": "coexist"}')
+            return ('{"same_dimension": true, "dimension_a": "姓名",'
+                    ' "dimension_b": "姓名", "verdict": "contradict"}')
+
+        orig = llm.chat
+        llm.chat = fake_chat
+        try:
+            out = scheduler.triage_conflicts(cfg, conn)
+        finally:
+            llm.chat = orig
+        self.assertEqual(out["auto_resolved"], 1)
+        self.assertEqual(len(out["kept_pending"]), 1)
+        self.assertEqual(out["kept_pending"][0]["verdict"], "contradict")
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) FROM conflict WHERE resolved=0").fetchone()[0], 1)
+        # LLM 无裁决权：任何事实都不被撤回/改写
+        self.assertEqual(conn.execute(
+            "SELECT COUNT(*) FROM memory WHERE status='active'").fetchone()[0], 3)
+
+
 class GraphExportTest(unittest.TestCase):
     def test_export_gv_and_drawio(self):
         from aimem import graph

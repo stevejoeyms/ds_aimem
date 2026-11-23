@@ -82,8 +82,14 @@ def build(cfg, conn) -> dict:
         for i in range(0, len(texts), 64):
             vecs += _embed_texts(ep, texts[i:i + 64])
     except Exception as e:
-        return {"status": "unavailable", "error": str(e)[:160],
-                "hint": "端点不支持 /embeddings；已自动降级 FTS + 查询扩展"}
+        msg = str(e)
+        if "429" in msg or "1113" in msg:
+            hint = "embedding 模型无可用额度/渠道（如智谱 1113 需单独充值）；已自动降级 FTS + 查询扩展"
+        elif "404" in msg or "405" in msg:
+            hint = "端点不支持 /embeddings；已自动降级 FTS + 查询扩展"
+        else:
+            hint = "embedding 端点异常；已自动降级 FTS + 查询扩展"
+        return {"status": "unavailable", "error": msg[:160], "hint": hint}
     conn.execute("DELETE FROM memory_embedding")
     now = now_iso()
     for r, v in zip(rows, vecs):

@@ -407,3 +407,58 @@ def digest(cfg: Config = None) -> dict:
     conn.commit()
     conn.close()
     return out
+
+
+TRIAGE_PROMPT = (
+    "你是记忆系统的矛盾初筛器。下面是同一谓词(身份)下的两条陈述。\n"
+    "只判断它们是否属于同一事实维度(如:都是姓名/都是雇主/都是职位/都是地点)，"
+    "不判断事实真假。\n"
+    '输出JSON: {"same_dimension": true/false, "dimension_a": "...", '
+    '"dimension_b": "...", "verdict": "coexist|contradict|unclear"}\n'
+    "规则: 不同维度 -> coexist；同维度且值明显互斥 -> contradict；拿不准 -> unclear。\n\n"
+    "陈述A: %s\n陈述B: %s"
+)
+
+
+def triage_conflicts(cfg, conn, *, limit: int = 50) -> dict:
+    """LLM 辅助矛盾初筛（flash 即可）：把『不同维度=可共存』的噪音对标记解决；
+    真矛盾/不确定仍留人工。LLM 无裁决权——不撤回、不改写任何事实。"""
+    from .llm import chat, parse_json_block
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM conflict WHERE resolved=0 ORDER BY detected_at LIMIT ?",
+        (limit,))]
+    resolved, kept, errors = [], [], 0
+    for c in rows:
+        a = conn.execute("SELECT predicate, value FROM memory WHERE memory_id=?",
+                         (c["memory_id_a"],)).fetchone()
+        b = conn.execute("SELECT predicate, value FROM memory WHERE memory_id=?",
+                         (c["memory_id_b"],)).fetchone()
+        if not a or not b:
+            conn.execute(
+                "UPDATE conflict SET resolved=1 WHERE memory_id_a=? AND memory_id_b=?",
+                (c["memory_id_a"], c["memory_id_b"]))
+            continue
+        try:
+            raw = chat(cfg.llm, [{"role": "user",
+                                  "content": TRIAGE_PROMPT % (a["value"], b["value"])}],
+                       max_tokens=300)
+            v = parse_json_block(raw) or {}
+            verdict = str(v.get("verdict", "unclear")).lower()
+        except Exception:
+            errors += 1
+            continue
+        item = {"pair": [c["memory_id_a"][:10], c["memory_id_b"][:10]],
+                "verdict": verdict,
+                "dimensions": [v.get("dimension_a"), v.get("dimension_b")],
+                "values": [a["value"], b["value"]]}
+        if verdict == "coexist":
+            conn.execute(
+                "UPDATE conflict SET resolved=1 WHERE memory_id_a=? AND memory_id_b=?",
+                (c["memory_id_a"], c["memory_id_b"]))
+            resolved.append(item)
+        else:
+            kept.append(item)
+    conn.commit()
+    return {"triaged": len(rows), "auto_resolved": len(resolved),
+            "kept_pending": kept, "errors": errors}
+
