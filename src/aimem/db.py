@@ -156,8 +156,9 @@ CREATE TABLE IF NOT EXISTS query_cache (
 def connect(db_path) -> sqlite3.Connection:
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
@@ -175,8 +176,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 def init_db(conn: sqlite3.Connection) -> None:
-    conn.executescript(DDL)
+    # 先迁移再 executescript：DDL 里的 idx_memory_batch 依赖 batch_id 列，
+    # 旧 v1 库必须先 ALTER 补列（全新库无 memory 表，_migrate 自动 no-op）
     _migrate(conn)
+    conn.executescript(DDL)
     conn.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
         (SCHEMA_VERSION,))

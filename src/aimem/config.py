@@ -68,6 +68,7 @@ class Config:
         "model": "",
         "timeout_s": 90,
         "max_batch_chars": 6000,
+        "concurrency": 4,          # LLM 提取并发数（写库仍串行加锁）
         "extract": {
             "enabled": True,
             "auto_threshold": 0.75,   # LLM 候选置信度 >= 此值才即时 active，其余等 digest

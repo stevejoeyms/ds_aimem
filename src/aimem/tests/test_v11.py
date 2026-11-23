@@ -140,6 +140,38 @@ class LLMExtractTest(unittest.TestCase):
             llm.chat, llm.resolve = orig_chat, orig_resolve
 
 
+class LLMPoolTest(unittest.TestCase):
+    def test_sync_llm_pool_concurrent(self):
+        from aimem import llm
+        from aimem.scheduler import sync
+        tmp = tempfile.mkdtemp()
+        cfg = make_cfg(tmp)
+        cfg.llm["enabled"] = True
+        cfg.llm["provider"] = "test-prov"
+        cfg.sources = {"claude_code": str(FIX / "claude_code")}
+        calls = {"n": 0}
+
+        def fake_chat(llm_cfg, messages, **kw):
+            calls["n"] += 1
+            return "[]"
+
+        orig_chat, orig_resolve = llm.chat, llm.resolve
+        llm.chat = fake_chat
+        llm.resolve = lambda c: {"base_url": "http://x", "api_key": "k",
+                                 "model": "fake-model"}
+        try:
+            s = sync(cfg)
+            self.assertEqual(s["llm"]["status"], "ok")
+            self.assertGreaterEqual(calls["n"], 1)
+            self.assertEqual(s["llm"]["drafts"], 0)
+            # 幂等：再跑一遍不重复调用
+            calls["n"] = 0
+            s2 = sync(cfg)
+            self.assertEqual(calls["n"], 0)
+        finally:
+            llm.chat, llm.resolve = orig_chat, orig_resolve
+
+
 class EntityTest(unittest.TestCase):
     def test_norm_merge(self):
         from aimem import entity

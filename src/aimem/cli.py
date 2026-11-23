@@ -125,10 +125,9 @@ def main(argv=None) -> int:
         s = sync(cfg, sources=args.sources, full=args.full)
         for name, st in s["sources"].items():
             print("[%s] files=%s parsed=%s skipped=%s errors=%s candidates=%s"
-                  " inserted=%s llm_drafts=%s llm_errors=%s"
+                  " inserted=%s"
                   % (name, st.get("files"), st.get("parsed"), st.get("skipped"),
-                     st.get("errors"), st.get("candidates"), st.get("inserted"),
-                     st.get("llm_drafts", 0), st.get("llm_errors", 0)))
+                     st.get("errors"), st.get("candidates"), st.get("inserted")))
             for e in st.get("error_samples", []):
                 print("   ERR", e)
         if "llm" in s:

@@ -25,11 +25,14 @@ AI_LOG_SOURCES = {"claude_code", "codex", "qoder", "qoder_cn", "kiro",
                   "dsh", "vscode_copilot", "metabuddy", "copilot_cli"}
 DOC_SOURCES = {"generic_md", "generic_xlsx"}
 
-# 单值谓词：同 scope 出现多个不同值视为疑似矛盾（偏好/事实/事件可共存）
-SINGLE_VALUE_PREDICATES = ("身份", "决策")
+# 单值谓词：同 scope 出现多个不相似值才挂起矛盾。只有身份是真正单值
+# （决策随时间自然共存，不算矛盾）；每组限对数防止 O(n^2) 爆表。
+SINGLE_VALUE_PREDICATES = ("身份",)
+MAX_CONFLICT_PAIRS_PER_GROUP = 10
 
 
-def _process_session(store, conn, session, source, key, stat, cfg, batch_id, llm_ok):
+def _process_session(store, conn, session, source, key, stat, cfg, batch_id,
+                      llm_ok, llm_tasks=None):
     stat["messages"] += len(session.messages)
     if source in DOC_SOURCES:
         if not session.project:
@@ -75,21 +78,12 @@ def _process_session(store, conn, session, source, key, stat, cfg, batch_id, llm
             " VALUES(?,?,?,?,?)"
             " ON CONFLICT(path, tool) DO UPDATE SET uses=excluded.uses",
             (key, session.scope or "global", tool, source, int(n)))
-    # LLM 补充提取（规则跑完后；防重 + 全降级）
-    if llm_ok and session.human_messages:
+    # LLM 补充提取：只收集任务，sync 尾部线程池并发跑（HTTP 并发 + 写库串行）
+    if llm_ok and session.human_messages and llm_tasks is not None:
         text = "\n".join(m.text for m in session.human_messages)
         if text.strip():
-            try:
-                from . import llm_extract
-                n = llm_extract.run_for_text(
-                    cfg, store, text=text, source=source, key=key,
-                    project=session.project, scope=session.scope or "global",
-                    batch_id=batch_id)
-                stat["llm_drafts"] = stat.get("llm_drafts", 0) + n
-            except Exception as e:
-                stat["llm_errors"] = stat.get("llm_errors", 0) + 1
-                if len(stat["error_samples"]) < 5:
-                    stat["error_samples"].append("llm %s: %s" % (key, str(e)[:200]))
+            llm_tasks.append((source, key, text, session.project,
+                              session.scope or "global", batch_id))
 
 
 def _sync_email(cfg, store, backend_factory=None) -> dict:
@@ -129,6 +123,53 @@ def _sync_email(cfg, store, backend_factory=None) -> dict:
     return {"status": "ok", "new": new, "seen": seen}
 
 
+def _run_llm_pool(cfg, tasks: list) -> dict:
+    """并发 LLM 提取：HTTP 在锁外并发，写库段持锁串行（SQLite 写安全）。"""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from . import llm_extract
+    from .db import connect
+    from .ledger import MemoryStore
+    conn = connect(cfg.db_path)
+    init_db(conn)
+    store = MemoryStore(conn, journal=backup.journaler(cfg))
+    lock = threading.Lock()
+    total = {"status": "ok", "tasks": len(tasks), "drafts": 0, "errors": 0,
+             "samples": []}
+
+    def work(t):
+        source, key, text, project, scope, batch_id = t
+        try:
+            body = llm_extract.eligible(cfg, text, source)
+            if not body:
+                return 0
+            h = llm_extract.state_hash(cfg, body)
+            with lock:
+                if conn.execute(
+                        "SELECT 1 FROM llm_extract_state WHERE content_hash=?",
+                        (h,)).fetchone():
+                    return 0
+            model_tag, out = llm_extract.call(cfg, body)     # 并发段：HTTP
+            with lock:
+                return llm_extract.ingest(                    # 串行段：写库
+                    cfg, store, body=body, raw_out=out, model_tag=model_tag,
+                    h=h, key=key, project=project, scope=scope, batch_id=batch_id)
+        except Exception as e:
+            with lock:
+                total["errors"] += 1
+                if len(total["samples"]) < 5:
+                    total["samples"].append("llm %s: %s" % (key, str(e)[:200]))
+            return 0
+
+    workers = max(1, min(int((cfg.llm or {}).get("concurrency", 4)), 8))
+    if tasks:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for n in pool.map(work, tasks):
+                total["drafts"] += n
+    conn.close()
+    return total
+
+
 def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
     cfg = cfg or Config.load()
     conn = connect(cfg.db_path)
@@ -140,6 +181,7 @@ def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
     summary: dict = {"started_at": started, "sources": {}}
 
     llm_ok = False
+    llm_tasks: list = []
     if (cfg.llm or {}).get("enabled"):
         try:
             from . import llm
@@ -199,7 +241,7 @@ def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
             n_msgs = 0
             for session in sessions:
                 _process_session(store, conn, session, source, key, stat, cfg,
-                                 batch_id, llm_ok)
+                                 batch_id, llm_ok, llm_tasks)
                 n_msgs += len(session.messages)
             conn.execute(
                 "INSERT INTO files(path, source, size, mtime, parsed_at,"
@@ -210,6 +252,14 @@ def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
                 (key, source, size, mtime, now_iso(), n_msgs, "ok", None))
         conn.commit()
         summary["sources"][source] = stat
+
+    # 并发 LLM 提取（HTTP 并发，写库串行；失败降级不影响规则管道）
+    if llm_ok and llm_tasks:
+        try:
+            summary["llm"] = _run_llm_pool(cfg, llm_tasks)
+        except Exception as e:
+            summary["llm"] = {"status": "failed", "error": str(e)[:200]}
+    conn.commit()
 
     # 邮件增量（失败不影响 sync 结果）
     try:
@@ -327,8 +377,11 @@ def digest(cfg: Config = None) -> dict:
     for r in [x for x in actives if x["predicate"] in SINGLE_VALUE_PREDICATES]:
         cgroups.setdefault((r["predicate"], r["scope"]), []).append(r)
     for items in cgroups.values():
+        pairs = 0
         for i in range(len(items)):
             for j in range(i + 1, len(items)):
+                if pairs >= MAX_CONFLICT_PAIRS_PER_GROUP:
+                    break
                 a, b = items[i], items[j]
                 if _near_dup(a["value"], b["value"]) or (
                         norm_key(a["value"]) == norm_key(b["value"])):

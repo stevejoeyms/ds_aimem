@@ -3,7 +3,8 @@
 - LLM 只产候选（Proposal），经既有 add_memory 通道入库，绝不直接改历史；
 - 每条必须带原文引句，本地核对引句真实存在（证据锚定，防幻觉）；
 - llm_extract_state 按 content_hash 记账：同一批文本不重复花钱；
-- 端点/解析失败抛 LLMError，由调度方记录并降级，规则管道不受影响。
+- 拆分为 eligible/state_hash/call/ingest 四段：call（HTTP）可放线程池并发，
+  ingest（写库）由调用方持锁串行 —— 并发提速且 SQLite 写安全。
 """
 from __future__ import annotations
 
@@ -28,38 +29,52 @@ def _norm(s) -> str:
     return "".join(str(s or "").split()).lower()
 
 
-def run_for_text(cfg, store, *, text, source, key, project, scope,
-                 batch_id=None) -> int:
-    """对一个文本块跑 LLM 提取，返回入库条数（0 = 无新内容/被门控）。"""
+def eligible(cfg, text, source) -> str:
+    """门控 + 截断；返回待提取正文（不合格返回空串）。"""
     llm_cfg = cfg.llm or {}
     if not llm_cfg.get("enabled", False):
-        return 0
+        return ""
     ex = llm_cfg.get("extract") or {}
     if not ex.get("enabled", True):
-        return 0
+        return ""
     excludes = set(ex.get("exclude_sources") or []) | {"email_outlook", "generic_xlsx"}
     if source in excludes:
-        return 0
+        return ""
     body = clip(text, int(llm_cfg.get("max_batch_chars") or 6000))
     if len(body.strip()) < 40:
-        return 0
+        return ""
+    return body
+
+
+def state_hash(cfg, body: str) -> str:
+    llm_cfg = cfg.llm or {}
     tag = "%s|%s|%s" % (llm_cfg.get("provider") or llm_cfg.get("base_url") or "",
                         llm_cfg.get("model") or "", llm_cfg.get("api_key") or "")
-    h = content_hash(tag + "\n" + body)
-    conn = store.conn
-    if conn.execute("SELECT 1 FROM llm_extract_state WHERE content_hash=?",
-                    (h,)).fetchone():
-        return 0
+    return content_hash(tag + "\n" + body)
 
+
+def call(cfg, body: str):
+    """HTTP 调用（并发段）。返回 (model_tag, raw_output)；失败抛 LLMError。"""
     from . import llm
+    llm_cfg = cfg.llm or {}
     model_tag = llm.resolve(llm_cfg)["model"]
     out = llm.chat(llm_cfg, [
         {"role": "system", "content": PROMPT},
         {"role": "user", "content": body},
     ], max_tokens=int(llm_cfg.get("max_tokens") or 2000),
        timeout_s=int(llm_cfg.get("timeout_s") or 90))
+    return model_tag, out
 
-    data = llm.parse_json_block(out)
+
+def ingest(cfg, store, *, body, raw_out, model_tag, h, key, project, scope,
+           batch_id=None) -> int:
+    """解析 + 锚定校验 + 入库 + 记账（串行段，调用方持锁）。返回入库条数。"""
+    from . import llm
+    llm_cfg = cfg.llm or {}
+    ex = llm_cfg.get("extract") or {}
+    conn = store.conn
+
+    data = llm.parse_json_block(raw_out)
     if isinstance(data, dict):
         data = data.get("items") or data.get("facts") or []
     items = [x for x in (data or []) if isinstance(x, dict)][:8]
@@ -79,7 +94,7 @@ def run_for_text(cfg, store, *, text, source, key, project, scope,
             continue
         if not value or len(value) > 200 or not (0.0 <= conf <= 1.0):
             continue
-        if not quote or _norm(quote) not in norm_body:   # 证据锚定：无引句/引句不在原文 -> 丢
+        if not quote or _norm(quote) not in norm_body:   # 证据锚定：防幻觉
             continue
         excerpt = clip(quote, 400)
         eid = store.add_evidence(
@@ -101,3 +116,18 @@ def run_for_text(cfg, store, *, text, source, key, project, scope,
         (h, key, model_tag, accepted, now_iso()))
     conn.commit()
     return accepted
+
+
+def run_for_text(cfg, store, *, text, source, key, project, scope,
+                 batch_id=None) -> int:
+    """串行兼容入口（单线程场景 / 测试）。"""
+    body = eligible(cfg, text, source)
+    if not body:
+        return 0
+    h = state_hash(cfg, body)
+    if store.conn.execute("SELECT 1 FROM llm_extract_state WHERE content_hash=?",
+                          (h,)).fetchone():
+        return 0
+    model_tag, out = call(cfg, body)
+    return ingest(cfg, store, body=body, raw_out=out, model_tag=model_tag,
+                  h=h, key=key, project=project, scope=scope, batch_id=batch_id)
