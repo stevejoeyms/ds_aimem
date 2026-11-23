@@ -1,0 +1,1 @@
+{"schemaVersion": 1, "dataModelVersion": 1, "id": "sess_1111-2222", "title": "测试会话", "agentMode": "vibe", "workspacePaths": ["c:\\demo\\kiroproj"], "rootPaths": ["c:\\demo\\kiroproj"], "createdAt": "2026-11-21T01:00:00.000Z", "lastModifiedAt": "2026-11-21T01:05:00.000Z", "modelId": "claude-sonnet-5", "status": "done"}

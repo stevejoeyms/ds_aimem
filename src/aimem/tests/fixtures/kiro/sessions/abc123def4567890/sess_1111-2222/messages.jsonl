@@ -1,0 +1,6 @@
+{"id":"m1","timestamp":"2026-11-21T01:00:01.000Z","payload":{"type":"user","content":"记住：团队周会改到周四上午。"}}
+{"id":"m2","timestamp":"2026-11-21T01:00:02.000Z","payload":{"type":"assistant","content":"已记录。"}}
+{"id":"m3","timestamp":"2026-11-21T01:00:03.000Z","payload":{"type":"tool_call","toolCallId":"tc1","toolName":"fsWrite","args":{"path":"a.txt"},"status":"ok","kind":"file"}}
+{"id":"m4","timestamp":"2026-11-21T01:00:04.000Z","payload":{"type":"tool_result","toolCallId":"tc1","content":"wrote","success":true,"durationMs":5}}
+{"id":"m5","timestamp":"2026-11-21T01:00:05.000Z","payload":{"type":"agent_note","content":"<session_context>内部注入</session_context>"}}
+{"id":"m6","timestamp":"2026-11-21T01:00:06.000Z","payload":{"type":"turn_end","stopReason":"ok"}}

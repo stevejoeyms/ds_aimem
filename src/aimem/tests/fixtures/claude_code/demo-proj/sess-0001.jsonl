@@ -1,0 +1,10 @@
+{"type":"summary","summary":"SQLite 记忆台账调研","leafUuid":"u9"}
+{"type":"queue-operation","operation":"x","timestamp":"2026-11-20T01:00:00.000Z","sessionId":"sess-0001"}
+{"type":"user","uuid":"u1","parentUuid":null,"timestamp":"2026-11-20T01:00:01.000Z","sessionId":"sess-0001","cwd":"C:\\demo\\proj","version":"2.0.0","gitBranch":"main","message":{"role":"user","content":"以后都用 SQLite 存台账，不要用 MongoDB。"}}
+{"type":"assistant","uuid":"u2","parentUuid":"u1","timestamp":"2026-11-20T01:00:02.000Z","sessionId":"sess-0001","cwd":"C:\\demo\\proj","message":{"id":"msg_a","role":"assistant","model":"m","content":[{"type":"text","text":"好的，记录你的偏好。"}]}}
+{"type":"assistant","uuid":"u3","parentUuid":"u2","timestamp":"2026-11-20T01:00:03.000Z","sessionId":"sess-0001","cwd":"C:\\demo\\proj","message":{"id":"msg_a","role":"assistant","model":"m","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sqlite3 t.db","description":"probe"}}]}}
+{"type":"user","uuid":"u4","parentUuid":"u3","timestamp":"2026-11-20T01:00:04.000Z","sessionId":"sess-0001","cwd":"C:\\demo\\proj","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok","is_error":false}]}}
+{"type":"user","uuid":"u5","parentUuid":"u4","timestamp":"2026-11-20T01:00:05.000Z","sessionId":"sess-0001","cwd":"C:\\demo\\proj","isMeta":true,"message":{"role":"user","content":"<system-reminder>系统提醒，不是人说的</system-reminder>"}}
+{"type":"assistant","uuid":"u6","timestamp":"2026-11-20T01:00:06.000Z","sessionId":"sess-0001","cwd":"C:\\demo\\proj","message":{"id":"msg_b","role":"assistant","model":"m","content":[{"type":"text","text":"我叫小助手，可以帮你"}]}}
+{"type":"user","uuid":"u7","timestamp":"2026-11-20T01:00:07.000Z","sessionId":"sess-0001","cwd":"C:\\demo\\proj","message":{"role":"user","content":"我是 Joey，在数据团队负责 CDP 平台。请记住这个。"}}
+{"type":"cost-state","timestamp":"2026-11-20T01:00:08.000Z"}

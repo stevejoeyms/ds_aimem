@@ -1,0 +1,29 @@
+# aimem —— AI 个人记忆台账：AI 会话日志 + Outlook 邮件 -> SQLite 台账 -> 只读 MCP
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aimem"
+version = "0.1.1"
+description = "Personal AI memory ledger: Claude Code / Codex / Qoder session logs + Outlook email -> SQLite ledger -> read-only MCP server"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["mcp>=1.2"]
+jieba = ["jieba>=0.42"]
+outlook = ["pywin32>=306; platform_system=='Windows'"]
+zstd = ["zstandard>=0.22"]
+all = ["mcp>=1.2", "jieba>=0.42", "pywin32>=306; platform_system=='Windows'", "zstandard>=0.22"]
+
+[project.scripts]
+aimem = "aimem.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"aimem.tests" = ["fixtures/**/*"]

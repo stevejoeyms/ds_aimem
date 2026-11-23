@@ -1,0 +1,195 @@
+"""SQLite 连接与 schema。WAL 模式；FTS5 用 unicode61 + 预分词。
+
+v2（0.1.1）新增：memory.batch_id / extractor_version（批次纠错）、
+entity_alias（实体归一）、conflict（矛盾挂起）、llm_extract_state（防重）、
+memory_embedding / query_cache（语义召回）。旧库 init_db 时自动迁移。
+"""
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+SCHEMA_VERSION = "2"
+
+DDL = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS memory (
+  memory_id   TEXT PRIMARY KEY,
+  subject     TEXT NOT NULL DEFAULT 'user',
+  predicate   TEXT NOT NULL,
+  value       TEXT NOT NULL,
+  scope       TEXT NOT NULL DEFAULT 'global',
+  project     TEXT,
+  status      TEXT NOT NULL DEFAULT 'candidate'
+              CHECK (status IN ('candidate','active','superseded','retracted','rejected')),
+  confidence  REAL NOT NULL DEFAULT 0.5,
+  source_type TEXT NOT NULL,
+  source_id   TEXT,
+  valid_from  TEXT,
+  valid_to    TEXT,
+  superseded_by TEXT,
+  recorded_at TEXT NOT NULL,
+  updated_at  TEXT,
+  note        TEXT,
+  batch_id    TEXT,
+  extractor_version TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_memory_status ON memory(status);
+CREATE INDEX IF NOT EXISTS idx_memory_scope  ON memory(scope);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_fact ON memory(subject, predicate, value, scope);
+CREATE INDEX IF NOT EXISTS idx_memory_batch ON memory(batch_id);
+
+CREATE TABLE IF NOT EXISTS evidence (
+  evidence_id  TEXT PRIMARY KEY,
+  kind         TEXT NOT NULL,
+  source_type  TEXT NOT NULL,
+  source_id    TEXT NOT NULL,
+  locator      TEXT,
+  speaker      TEXT,
+  ts           TEXT,
+  excerpt      TEXT,
+  content_hash TEXT,
+  created_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_source ON evidence(source_type, source_id);
+
+CREATE TABLE IF NOT EXISTS memory_evidence (
+  memory_id   TEXT NOT NULL REFERENCES memory(memory_id) ON DELETE CASCADE,
+  evidence_id TEXT NOT NULL REFERENCES evidence(evidence_id),
+  PRIMARY KEY (memory_id, evidence_id)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(text, memory_id UNINDEXED, tokenize='unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(text, evidence_id UNINDEXED, tokenize='unicode61');
+
+CREATE TABLE IF NOT EXISTS graph_node (
+  node_id    TEXT PRIMARY KEY,
+  kind       TEXT NOT NULL,
+  name       TEXT NOT NULL,
+  attrs      TEXT NOT NULL DEFAULT '{}',
+  updated_at TEXT
+);
+CREATE TABLE IF NOT EXISTS graph_edge (
+  edge_id     TEXT PRIMARY KEY,
+  src         TEXT NOT NULL,
+  dst         TEXT NOT NULL,
+  rel         TEXT NOT NULL,
+  valid_from  TEXT,
+  valid_to    TEXT,
+  status      TEXT NOT NULL DEFAULT 'active',
+  memory_id   TEXT,
+  evidence_id TEXT,
+  updated_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_edge_rel ON graph_edge(rel);
+CREATE INDEX IF NOT EXISTS idx_edge_src ON graph_edge(src);
+CREATE INDEX IF NOT EXISTS idx_edge_dst ON graph_edge(dst);
+
+CREATE TABLE IF NOT EXISTS files (
+  path       TEXT PRIMARY KEY,
+  source     TEXT NOT NULL,
+  size       INTEGER,
+  mtime      REAL,
+  parsed_at  TEXT,
+  line_count INTEGER,
+  status     TEXT,
+  error      TEXT
+);
+CREATE TABLE IF NOT EXISTS sync_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  started_at  TEXT,
+  finished_at  TEXT,
+  summary     TEXT
+);
+CREATE TABLE IF NOT EXISTS tool_use_stat (
+  path    TEXT NOT NULL,
+  project TEXT NOT NULL,
+  tool    TEXT NOT NULL,
+  source  TEXT NOT NULL,
+  uses    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (path, tool)
+);
+
+CREATE TABLE IF NOT EXISTS entity_alias (
+  alias      TEXT PRIMARY KEY,
+  canonical  TEXT NOT NULL,
+  rule       TEXT NOT NULL DEFAULT 'norm',
+  created_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_alias_canonical ON entity_alias(canonical);
+
+CREATE TABLE IF NOT EXISTS conflict (
+  memory_id_a TEXT NOT NULL,
+  memory_id_b TEXT NOT NULL,
+  predicate   TEXT,
+  scope       TEXT,
+  detected_at TEXT,
+  resolved    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (memory_id_a, memory_id_b)
+);
+
+CREATE TABLE IF NOT EXISTS llm_extract_state (
+  content_hash TEXT PRIMARY KEY,
+  source_id    TEXT,
+  model        TEXT,
+  drafts       INTEGER,
+  done_at      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS memory_embedding (
+  memory_id  TEXT PRIMARY KEY,
+  model      TEXT,
+  dim        INTEGER,
+  vec        BLOB,
+  updated_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS query_cache (
+  query      TEXT PRIMARY KEY,
+  expansion  TEXT,
+  created_at TEXT
+);
+"""
+
+
+def connect(db_path) -> sqlite3.Connection:
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """v1 -> v2：给已存在的 memory 表补列（幂等）。"""
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(memory)")}
+        for col in ("batch_id", "extractor_version"):
+            if col not in cols:
+                conn.execute("ALTER TABLE memory ADD COLUMN %s TEXT" % col)
+    except Exception:
+        pass
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(DDL)
+    _migrate(conn)
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
+        (SCHEMA_VERSION,))
+    conn.commit()
+
+
+def fts_delete(conn: sqlite3.Connection, memory_id: str) -> None:
+    rowids = [r[0] for r in conn.execute(
+        "SELECT rowid FROM memory_fts WHERE memory_id=?", (memory_id,))]
+    for rid in rowids:
+        conn.execute("DELETE FROM memory_fts WHERE rowid=?", (rid,))
+
+
+def fts_insert(conn: sqlite3.Connection, memory_id: str, token_text: str) -> None:
+    conn.execute("INSERT INTO memory_fts(text, memory_id) VALUES(?, ?)",
+                 (token_text, memory_id))

@@ -1,0 +1,3 @@
+{"type":"workspace-directories","directories":["c:\\demo\\qoderapp"],"timestamp":"2026-11-22T01:00:00.000Z","sessionId":"sess-q1"}
+{"type":"user","uuid":"q1","timestamp":"2026-11-22T01:00:01.000Z","sessionId":"sess-q1","origin":{"kind":"human"},"humanInput":{"text":"我喜欢用中文写注释。"},"message":{"role":"user","content":"我喜欢用中文写注释。"}}
+{"type":"assistant","uuid":"q2","timestamp":"2026-11-22T01:00:02.000Z","sessionId":"sess-q1","message":{"id":"msg_q","role":"assistant","content":[{"type":"text","text":"好的。"}]}}
