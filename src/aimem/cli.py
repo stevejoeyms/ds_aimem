@@ -31,6 +31,8 @@ def main(argv=None) -> int:
     p.add_argument("--source", action="append", dest="sources",
                    help="限定数据源（可重复）")
     p.add_argument("--full", action="store_true", help="忽略文件指纹强制重扫（LLM 回填也走这个）")
+    p.add_argument("--digest", action="store_true",
+                   help="同步后立即 digest（晋级/去重/矛盾检测；计划任务用这个闭环）")
 
     p = sub.add_parser("digest", help="消化待审：快照->全自动生效->去重->矛盾挂起->重建图谱")
     p = sub.add_parser("status", help="台账状态")
@@ -125,6 +127,9 @@ def main(argv=None) -> int:
     if args.cmd == "sync":
         from .scheduler import sync
         s = sync(cfg, sources=args.sources, full=args.full)
+        if args.digest:
+            from .scheduler import digest
+            s["digest"] = digest(cfg)
         for name, st in s["sources"].items():
             print("[%s] files=%s parsed=%s skipped=%s errors=%s candidates=%s"
                   " inserted=%s"
@@ -138,6 +143,12 @@ def main(argv=None) -> int:
             print("email:", _j(s["email"]))
         if s.get("backup"):
             print("backup:", s["backup"])
+        if s.get("digest"):
+            d = s["digest"]
+            print("digest: promoted=%s merged=%s/%s conflicts_new=%s counts=%s"
+                  % (d.get("promoted"), d.get("merged_near_duplicates"),
+                     d.get("merged_norm_variants"), d.get("conflicts_new"),
+                     json.dumps(d.get("counts", {}), ensure_ascii=False)))
         print("counts:", json.dumps(s.get("counts", {}), ensure_ascii=False),
               "graph:", json.dumps(s.get("graph", {})))
         return 0
