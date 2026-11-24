@@ -31,82 +31,155 @@ def _node(conn, kind, name, attrs=None, updated_at=None):
 
 
 def _edge(conn, src, dst, rel, *, valid_from=None, valid_to=None, status="active",
-          memory_id=None, updated_at=None):
+          memory_id=None, evidence_id=None, updated_at=None):
+    if src == dst:
+        return
+    # 同一关系的多条断言/来源各自保有时间和出处，不用首条覆盖后续证据。
     conn.execute(
         "INSERT OR IGNORE INTO graph_edge(edge_id, src, dst, rel, valid_from, valid_to,"
         " status, memory_id, evidence_id, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (stable_id("edge", src, dst, rel), src, dst, rel, valid_from, valid_to,
-         status, memory_id, "", updated_at or now_iso()))
+        (stable_id("edge", src, dst, rel, memory_id or "", evidence_id or ""),
+         src, dst, rel, valid_from, valid_to, status, memory_id, evidence_id,
+         updated_at or now_iso()))
 
 
 def rebuild(conn: sqlite3.Connection) -> dict:
-    """从台账 + 工具使用统计重建整张图（幂等，可随时重跑）。别名归一到 canonical。"""
+    """原子替换派生表；台账事实、原文陈述、工具统计是三类不同的边。"""
     from .entity import canonical_map
-    amap = canonical_map(conn)
-    now = now_iso()
-    conn.execute("DELETE FROM graph_edge")
-    conn.execute("DELETE FROM graph_node")
-    conn.execute(
-        "INSERT OR IGNORE INTO graph_node(node_id, kind, name, attrs, updated_at)"
-        " VALUES('user', 'person', 'user', '{}', ?)", (now,))
-    for r in conn.execute(
-            "SELECT * FROM memory WHERE status IN ('active','superseded')").fetchall():
-        kind = PRED_KIND.get(r["predicate"], "fact")
-        name = amap.get(r["value"], r["value"])
-        attrs = {"scope": r["scope"], "predicate": r["predicate"],
-                 "src": "llm" if r["extractor_version"] else "rules"}
-        nid = _node(conn, kind, clip(name, 80), attrs, now)
-        _edge(conn, "user", nid, r["predicate"], valid_from=r["valid_from"],
-              valid_to=r["valid_to"], status=r["status"],
-              memory_id=r["memory_id"], updated_at=now)
-        if r["scope"] and r["scope"] != "global":
-            pname = amap.get(r["scope"], r["scope"])
-            pid = _node(conn, "project", pname, {}, now)
-            _edge(conn, "user", pid, "参与", valid_from=r["valid_from"],
-                  valid_to=r["valid_to"], status=r["status"],
-                  memory_id=r["memory_id"], updated_at=now)
-    for t in conn.execute(
-            "SELECT project, tool, SUM(uses) AS uses FROM tool_use_stat"
-            " GROUP BY project, tool").fetchall():
-        tid = _node(conn, "tool", t["tool"], {"projects": t["project"]}, now)
-        _edge(conn, "user", tid, "使用", updated_at=now)
-    conn.commit()
+    from .relations import iter_evidence_relations
+    with conn:
+        conn.execute("DELETE FROM graph_edge")
+        conn.execute("DELETE FROM graph_node")
+        amap = canonical_map(conn)
+        now = now_iso()
+        conn.execute("INSERT INTO graph_node VALUES('user','person','user','{}',?)", (now,))
+        for r in conn.execute(
+                "SELECT * FROM memory WHERE status IN ('active','superseded') ORDER BY memory_id"):
+            kind = PRED_KIND.get(r["predicate"], "fact")
+            # 字符截断只用于显示，不能用于实体身份。
+            attrs = {"scope": r["scope"], "predicate": r["predicate"],
+                     "src": "llm" if str(r["source_type"]).startswith("llm:") else "rules"}
+            nid = _node(conn, kind, amap.get(r["value"], r["value"]), attrs, now)
+            sid = "user" if r["subject"] == "user" else _node(conn, "other", r["subject"], {}, now)
+            support = dict(valid_from=r["valid_from"], valid_to=r["valid_to"],
+                           status=r["status"], memory_id=r["memory_id"], updated_at=now)
+            _edge(conn, sid, nid, r["predicate"], **support)
+            if sid == "user" and r["scope"] not in (None, "", "global"):
+                pid = _entity_node(conn, "project", r["scope"], now)
+                _edge(conn, sid, pid, "参与", **support)
+        for t in conn.execute("SELECT DISTINCT tool FROM tool_use_stat ORDER BY tool"):
+            tid = _entity_node(conn, "tool", t["tool"], now)
+            _edge(conn, "user", tid, "使用", updated_at=now)
+        for r in iter_evidence_relations(conn):
+            sid = _entity_node(conn, r["src_kind"], r["src"], now)
+            tid = _entity_node(conn, r["dst_kind"], r["dst"], now)
+            _edge(conn, sid, tid, r["rel"], evidence_id=r["evidence_id"], updated_at=now)
     return {"nodes": conn.execute("SELECT COUNT(*) FROM graph_node").fetchone()[0],
-            "edges": conn.execute("SELECT COUNT(*) FROM graph_edge").fetchone()[0]}
+            "edges": conn.execute("SELECT COUNT(*) FROM graph_edge").fetchone()[0],
+            "relation_edges": conn.execute(
+                "SELECT COUNT(*) FROM graph_edge WHERE evidence_id IS NOT NULL").fetchone()[0]}
 
 
-def query(conn: sqlite3.Connection, *, node=None, rel=None, depth=1, limit=80) -> dict:
-    sql = "SELECT * FROM graph_edge WHERE 1=1"
-    params: list = []
-    if rel:
-        sql += " AND rel = ?"
-        params.append(rel)
+def _entity_node(conn, kind, name, now):
+    from .entity import typed_name
+    canonical, key = typed_name(conn, kind, name)
+    nid = stable_id("entity", kind, key)
+    conn.execute("INSERT OR IGNORE INTO graph_node VALUES(?,?,?,'{}',?)",
+                 (nid, kind, canonical, now))
+    return nid
+
+
+def query(conn: sqlite3.Connection, *, node=None, rel=None, depth=1, limit=80,
+          evidence_only=False, include_user=False, history=False) -> dict:
+    """限宽 BFS（可双向走，但输出保留真实有向边）。返回实际遍历的边及证据。"""
+    from .entity import typed_name
+    limit = max(1, min(int(limit), 200))
+    depth = max(1, min(int(depth), 4))
+    seed = set()
     if node:
-        sql += (" AND (src IN (SELECT node_id FROM graph_node WHERE name=? OR node_id=?)"
-                " OR dst IN (SELECT node_id FROM graph_node WHERE name=? OR node_id=?))")
-        params += [node, node, node, node]
-    sql += " LIMIT ?"
-    params.append(limit)
-    edges = [dict(r) for r in conn.execute(sql, params)]
-    if not edges:
-        return {"nodes": [], "edges": []}
-    ids = {e["src"] for e in edges} | {e["dst"] for e in edges}
-    frontier = set(ids)
-    for _ in range(max(0, int(depth) - 1)):
-        qmarks = ",".join("?" * len(frontier))
-        more = [dict(r) for r in conn.execute(
-            "SELECT * FROM graph_edge WHERE src IN (%s) OR dst IN (%s) LIMIT ?"
-            % (qmarks, qmarks),
-            list(frontier) + list(frontier) + [limit])]
-        newly = ({e["src"] for e in more} | {e["dst"] for e in more}) - frontier
-        if not newly:
+        from .entity import entity_key
+        for n in conn.execute("SELECT * FROM graph_node ORDER BY node_id"):
+            if node in (n["node_id"], n["name"]) or (
+                    n["node_id"] == stable_id("entity", n["kind"], entity_key(n["name"]))
+                    and typed_name(conn, n["kind"], node)[1] == entity_key(n["name"])):
+                seed.add(n["node_id"])
+        if not seed:
+            return {"nodes": [], "edges": []}
+    base = """ FROM graph_edge g LEFT JOIN memory m ON m.memory_id=g.memory_id
+        WHERE (COALESCE(g.memory_id,'')='' OR m.status IN ('active'"""
+    base += ",'superseded'" if history else ""
+    base += (")) AND (COALESCE(g.evidence_id,'')='' OR EXISTS "
+             "(SELECT 1 FROM evidence ev WHERE ev.evidence_id=g.evidence_id))")
+    params = []
+    if evidence_only or (node and depth > 1):
+        base += (" AND (COALESCE(g.evidence_id,'')<>'' OR EXISTS "
+                 "(SELECT 1 FROM memory_evidence me JOIN evidence ev USING(evidence_id) "
+                 "WHERE me.memory_id=g.memory_id))")
+    if rel:
+        base += " AND g.rel=?"
+        params.append(rel)
+    select = "SELECT g.*, m.scope, COALESCE(m.status,g.status) AS live_status" + base
+    order = " ORDER BY (g.src='user' OR g.dst='user'), g.rel, g.src, g.dst, g.edge_id LIMIT ?"
+    edges = {}
+    hops = {n: 0 for n in seed}
+    parents = {}
+    frontier = seed
+    for hop in range(1, (depth if node else 1) + 1):
+        if node and not frontier:
             break
-        frontier |= newly
-        ids |= newly
-    qmarks = ",".join("?" * len(ids))
-    nodes = [dict(r) for r in conn.execute(
-        "SELECT * FROM graph_node WHERE node_id IN (%s)" % qmarks, list(ids))]
-    return {"nodes": nodes, "edges": edges}
+        sql, args = select, list(params)
+        if node:
+            ids = sorted(frontier)
+            marks = ",".join("?" for _ in ids)
+            sql += f" AND (g.src IN ({marks}) OR g.dst IN ({marks}))"
+            args += ids + ids
+        if edges:
+            sql += " AND g.edge_id NOT IN (" + ",".join("?" for _ in edges) + ")"
+            args += list(edges)
+        new = set()
+        for row in conn.execute(sql + order, args + [limit - len(edges)]):
+            e = dict(row)
+            e["status"] = e.pop("live_status")
+            e["hop"] = hop
+            e["basis"] = "observation" if e["evidence_id"] else ("ledger" if e["memory_id"] else "telemetry")
+            e["evidence"] = _evidence(conn, e)
+            edges[e["edge_id"]] = e
+            for nid in (e["src"], e["dst"]):
+                if nid not in hops:
+                    new.add(nid)
+                    hops[nid] = hop if node else 0
+                    parents[nid] = (e["dst"] if nid == e["src"] else e["src"], e["edge_id"])
+        # user 可以作为起点/端点，但默认不作为任意两个实体间的桥。
+        frontier = new if include_user else new - {"user"}
+        if len(edges) >= limit:
+            break
+    if not hops:
+        return {"nodes": [], "edges": []}
+    marks = ",".join("?" for _ in hops)
+    nodes = [dict(r, hop=hops[r["node_id"]]) for r in conn.execute(
+        f"SELECT * FROM graph_node WHERE node_id IN ({marks}) ORDER BY kind,name,node_id", list(hops))]
+    # Representative shortest navigation path for each multi-hop destination.
+    paths = []
+    for n in nodes:
+        if n["hop"] < 2:
+            continue
+        ids, steps = [n["node_id"]], []
+        while ids[-1] in parents:
+            parent, edge_id = parents[ids[-1]]
+            ids.append(parent)
+            steps.append(edge_id)
+        paths.append({"nodes": ids[::-1], "edges": steps[::-1]})
+    return {"nodes": nodes, "edges": list(edges.values()), "paths": paths,
+            "limit_reached": len(edges) == limit, "seed_ids": sorted(seed),
+            "note": "邻接探索，不作传递推理；observation 是原文陈述，不等于当前已验证事实。"}
+
+
+def _evidence(conn, edge):
+    return [dict(row, untrusted_source=True) for row in conn.execute(
+        "SELECT evidence_id,source_type,source_id,locator,speaker,ts,excerpt,content_hash FROM evidence"
+        " WHERE evidence_id=? OR evidence_id IN"
+        " (SELECT evidence_id FROM memory_evidence WHERE memory_id=?)"
+        " ORDER BY ts DESC,evidence_id LIMIT 3", (edge["evidence_id"], edge["memory_id"]))]
 
 
 # ---------------- 导出（确定性） ----------------

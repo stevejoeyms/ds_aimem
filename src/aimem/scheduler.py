@@ -307,6 +307,16 @@ def _near_dup(a, b) -> bool:
     return (sa in sb) or (sb in sa) or (sa[:20] == sb[:20])
 
 
+def refresh_local_index(cfg: Config) -> dict:
+    """Scheduled CLI sync refreshes the local index after final ledger changes."""
+    from . import embed
+    conn = connect(cfg.db_path)
+    try:
+        return embed.build(cfg, conn)
+    finally:
+        conn.close()
+
+
 def digest(cfg: Config = None) -> dict:
     """消化：digest 前强制快照 -> 全部自动生效 -> 近似/归一去重 -> 矛盾挂起 -> 重建。
 

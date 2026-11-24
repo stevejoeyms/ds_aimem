@@ -97,10 +97,11 @@ class Api:
                          for e in m.get("evidence") or []]
         return m
 
-    def memory_graph(self, node=None, rel=None, depth=1, limit=50) -> dict:
+    def memory_graph(self, node=None, rel=None, depth=1, limit=50, evidence_only=False) -> dict:
         return _graph.query(self.conn, node=node, rel=rel,
                             depth=max(1, min(int(depth or 1), 3)),
-                            limit=max(1, min(int(limit or 50), 200)))
+                            limit=max(1, min(int(limit or 50), 200)),
+                            evidence_only=evidence_only)
 
     # ---------------- 邮件（对话式提取） ----------------
     def email_search(self, query, folder=None, days=None, limit=10) -> dict:
@@ -208,11 +209,11 @@ def build_server(api: Api):
 
     @mcp.tool()
     def memory_graph(node: str = "", rel: str = "", depth: int = 1,
-                     limit: int = 50) -> dict:
-        """查询派生知识图谱（节点/边）。rel 如 偏好/决策/参与/使用；node 如 user。"""
+                     limit: int = 50, evidence_only: bool = False) -> dict:
+        """查询派生知识图谱及逐边原文；多跳不借 user 串联，不推导新事实。"""
         try:
             return api.memory_graph(node=node or None, rel=rel or None,
-                                    depth=depth, limit=limit)
+                                    depth=depth, limit=limit, evidence_only=evidence_only)
         except Exception as e:
             return {"error": str(e)[:300]}
 

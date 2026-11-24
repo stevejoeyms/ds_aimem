@@ -9,7 +9,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
 DDL = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -118,6 +118,13 @@ CREATE TABLE IF NOT EXISTS entity_alias (
   created_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_alias_canonical ON entity_alias(canonical);
+
+CREATE TABLE IF NOT EXISTS graph_entity_alias (
+  kind TEXT NOT NULL,
+  alias_key TEXT NOT NULL,
+  canonical TEXT NOT NULL,
+  PRIMARY KEY (kind, alias_key)
+);
 
 CREATE TABLE IF NOT EXISTS conflict (
   memory_id_a TEXT NOT NULL,

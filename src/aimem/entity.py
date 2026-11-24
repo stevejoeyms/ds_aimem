@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+import unicodedata
+
 from .util import now_iso
 
 AUTO_MERGE_LIMIT = 8   # 单个 canonical 的自动别名数上限
@@ -65,6 +67,38 @@ def merge(conn, alias: str, canonical: str) -> bool:
         " VALUES(?,?,?,?)", (alias, canonical, "manual", now_iso()))
     conn.commit()
     return bool(cur.rowcount)
+
+
+def entity_key(name: str) -> str:
+    # Unlike legacy memory normalization, punctuation is identity-bearing (C vs C++).
+    return " ".join(unicodedata.normalize("NFC", name).casefold().split())
+
+
+def typed_name(conn, kind: str, name: str) -> tuple[str, str]:
+    key = entity_key(name)
+    # One-hop explicit mapping; no transitive accidental merge.
+    row = conn.execute("SELECT canonical FROM graph_entity_alias WHERE kind=? AND alias_key=?",
+                       (kind, key)).fetchone()
+    return (row[0], entity_key(row[0])) if row else (name, key)
+
+
+def set_typed_alias(conn, kind: str, alias: str, canonical: str | None) -> None:
+    if kind not in {"person", "project", "tool", "component", "model", "organization", "concept", "method", "package", "dimension", "database", "technology", "other"}:
+        raise ValueError("unknown entity kind")
+    key = entity_key(alias)
+    if not key:
+        raise ValueError("empty alias")
+    with conn:
+        if canonical is None:
+            conn.execute("DELETE FROM graph_entity_alias WHERE kind=? AND alias_key=?", (kind, key))
+            return
+        target = entity_key(canonical)
+        if not target or target == key:
+            raise ValueError("alias and canonical must differ")
+        rows = conn.execute("SELECT alias_key,canonical FROM graph_entity_alias WHERE kind=?", (kind,))
+        if any(a == target or entity_key(c) == key for a, c in rows):
+            raise ValueError("canonical names cannot also be aliases")
+        conn.execute("INSERT OR REPLACE INTO graph_entity_alias VALUES(?,?,?)", (kind, key, canonical))
 
 
 def stats(conn) -> dict:

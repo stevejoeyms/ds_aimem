@@ -77,6 +77,9 @@ def main(argv=None) -> int:
     p.add_argument("--node", default=None)
     p.add_argument("--rel", default=None)
     p.add_argument("--depth", type=int, default=1)
+    p.add_argument("--evidence-only", action="store_true")
+    p.add_argument("--through-user", action="store_true", help="允许把 user 作为中间节点")
+    p.add_argument("--history", action="store_true", help="同时显示已被替代的台账边")
     p.add_argument("--rebuild", action="store_true")
     p.add_argument("--export", default=None, help="导出文件路径")
     p.add_argument("--format", dest="fmt", default="gv", choices=["gv", "drawio"])
@@ -85,7 +88,10 @@ def main(argv=None) -> int:
     p = sub.add_parser("entity", help="实体归一：别名统计/重建/人工合并")
     p.add_argument("--rebuild", action="store_true")
     p.add_argument("--merge", nargs=2, metavar=("ALIAS", "CANONICAL"),
-                   help="人工合并两个实体名")
+                   help="人工合并两个实体名（旧台账别名）")
+    aliases = p.add_mutually_exclusive_group()
+    aliases.add_argument("--alias", nargs=3, metavar=("KIND", "ALIAS", "CANONICAL"))
+    aliases.add_argument("--unalias", nargs=2, metavar=("KIND", "ALIAS"))
 
     p = sub.add_parser("backup", help="立即快照（VACUUM INTO，带 quick_check）")
     p.add_argument("--reason", default="manual")
@@ -130,6 +136,9 @@ def main(argv=None) -> int:
         if args.digest:
             from .scheduler import digest
             s["digest"] = digest(cfg)
+        if (cfg.embedding or {}).get("provider") == "local-bge":
+            from .scheduler import refresh_local_index
+            print("embedding:", _j(refresh_local_index(cfg)))
         for name, st in s["sources"].items():
             print("[%s] files=%s parsed=%s skipped=%s errors=%s candidates=%s"
                   " inserted=%s"
@@ -294,7 +303,9 @@ def main(argv=None) -> int:
         if args.rebuild:
             print(_j(graph.rebuild(conn)))
             return 0
-        res = graph.query(conn, node=args.node, rel=args.rel, depth=args.depth)
+        res = graph.query(conn, node=args.node, rel=args.rel, depth=args.depth,
+                          evidence_only=args.evidence_only, include_user=args.through_user,
+                          history=args.history)
         if args.json:
             print(_j(res))
             return 0
@@ -309,6 +320,16 @@ def main(argv=None) -> int:
         from . import entity
         conn = connect(cfg.db_path)
         init_db(conn)
+        if args.alias or args.unalias:
+            kind, alias, *target = args.alias or args.unalias
+            try:
+                entity.set_typed_alias(conn, kind, alias, target[0] if target else None)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+            from . import graph as _g
+            print(_j(_g.rebuild(conn)))
+            return 0
         if args.merge:
             alias, canonical = args.merge
             ok = entity.merge(conn, alias, canonical)

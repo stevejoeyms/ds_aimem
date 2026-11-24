@@ -18,6 +18,8 @@ Gemini CLI / 任意 agent harness）都能接上。
 5. **scope 隔离**：项目级事实只在本项目或 global 查询中出现。
 6. **幂等同步**：`aimem sync` 可被 harness / 任务计划随便反复调用，按文件指纹跳过。
 
+本地 BGE 语义召回和可追溯多跳图谱，见 [设计与验收](KG-LOCAL-EMBED.md)。
+
 ## 快速开始
 
 ```bash
