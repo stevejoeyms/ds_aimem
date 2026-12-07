@@ -155,7 +155,8 @@ class Api:
     # ---------------- 原始证据检索（只读） ----------------
     def evidence_search(self, query, source_type=None, limit=10, *, source_id=None,
                         historical_intent=True, semantic=None,
-                        max_per_source: int | None = None) -> dict:
+                        max_per_source: int | None = None,
+                        min_semantic_score: float | None = None) -> dict:
         if is_outlook(source_type):
             return {"query": query, "results": [], "abstained": True,
                     "reason": "email_requires_separate_recall"}
@@ -163,16 +164,19 @@ class Api:
                                                   source_id=source_id, limit=limit,
                                                   historical_intent=historical_intent,
                                                   semantic=semantic,
-                                                  max_per_source=max_per_source)}
+                                                  max_per_source=max_per_source,
+                                                  min_semantic_score=min_semantic_score)}
 
     def email_evidence_recall(self, query, source_id=None, limit=10, *,
-                              semantic=None, max_per_source: int | None = None) -> dict:
+                              semantic=None, max_per_source: int | None = None,
+                              min_semantic_score: float | None = None) -> dict:
         # Registration is a host capability decision, not a model-supplied flag.
         return {"query": query, **recall_evidence(self.conn, query, source_type="email_outlook",
                                                   source_id=source_id, limit=limit,
                                                   historical_intent=True,
                                                   semantic=semantic,
-                                                  max_per_source=max_per_source)}
+                                                  max_per_source=max_per_source,
+                                                  min_semantic_score=min_semantic_score)}
 
     # ---------------- 状态 ----------------
     def status(self) -> dict:
@@ -261,7 +265,7 @@ def build_server(api: Api, *, register_email_ingest: bool = False,
         @mcp.tool(**ro)
         def memory_graph(node: str = "", rel: str = "", depth: int = 1,
                          limit: int = 50, evidence_only: bool = False) -> dict:
-            """查询派生知识图谱及逐边原文（只读）。node 可填实体名、模板、表全名或字段名；多跳不推导新事实。若无边，改用 recall。"""
+            """查询派生知识图谱及逐边原文（只读）。node 可填实体名、模板、表全名或字段名；省略 node 时返回最近的相关关系边（mode=recent）。多跳不推导新事实。若无边，改用 recall。"""
             try:
                 return api.memory_graph(node=node or None, rel=rel or None,
                                         depth=depth, limit=limit, evidence_only=evidence_only)

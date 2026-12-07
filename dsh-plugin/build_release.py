@@ -14,8 +14,16 @@ assets = here / 'build-assets'
 manifest = json.loads((here / 'package.json').read_bytes())
 version = re.search(r'__version__ = "([^"]+)"', (repo / 'src/aimem/__init__.py').read_text(encoding="utf-8"))[1]
 assert version == manifest['version']
-files = {p: here / p for p in ('package.json', 'index.js', 'client.cjs', 'plugin_runtime.py', 'sync_receipt.py', 'embedding_runtime.py', 'cordis.patch.yml', 'icon.svg', 'README.md')}
+files = {p: here / p for p in ('package.json', 'index.js', 'client.cjs', 'document-panel-host.js', 'plugin_runtime.py', 'sync_receipt.py', 'embedding_runtime.py', 'cordis.patch.yml', 'icon.svg', 'README.md')}
+files['client.document-panel.js'] = here / 'document-panel.cjs'
+if (here / 'THIRD-PARTY.md').is_file():
+    files['THIRD-PARTY.md'] = here / 'THIRD-PARTY.md'
 files['LICENSE'] = repo / 'LICENSE'
+for required_local in ('document-panel-host.js', 'client.document-panel.js'):
+    assert files[required_local].is_file(), files[required_local]
+index_src = (here / 'index.js').read_text(encoding='utf-8')
+for imp in re.findall(r"""from\s+['"]\./([^'"]+)['"]""", index_src):
+    assert imp in files, f'missing import target in package: {imp}'
 for target, source in {'locale': here/'locale', 'src/aimem': repo/'src/aimem', 'vendor': assets/'site-packages', 'embed/bin': assets/'local-embed/bin', 'embed': assets/'local-embed/models', 'licenses': assets/'licenses'}.items():
     assert source.is_dir(), source
     for p in source.rglob('*'):
@@ -34,9 +42,22 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--out-dir', type=Path, default=repo / 'dist')
 out = parser.parse_args().out_dir.resolve() / f'aimem-memory-{version}-win-x64.tgz'
 out.parent.mkdir(exist_ok=True)
+def _patch_jieba_warnings(relative: str, data: bytes) -> bytes:
+    if relative == 'vendor/jieba/__init__.py':
+        text = data.decode('utf-8')
+        text = text.replace('re.compile("([\\u4E00-\\u9FD5a-zA-Z0-9+#&\\._%-]+)", re.U)', 're.compile(r"([\\u4E00-\\u9FD5a-zA-Z0-9+#&._%-]+)", re.U)')
+        text = text.replace('re.compile("(\\r\\n|\\s)", re.U)', 're.compile(r"(\\r\\n|\\s)", re.U)')
+        return text.encode('utf-8')
+    if relative == 'vendor/jieba/finalseg/__init__.py':
+        text = data.decode('utf-8')
+        text = text.replace('re.compile("([\\u4E00-\\u9FD5]+)")', 're.compile(r"([\\u4E00-\\u9FD5]+)")')
+        return text.encode('utf-8')
+    return data
+
+
 with out.open('wb') as raw, gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0, compresslevel=6) as gz, tarfile.open(fileobj=gz, mode='w') as tar:
     for relative, path in sorted(files.items()):
-        data = path.read_bytes()
+        data = _patch_jieba_warnings(relative, path.read_bytes())
         info = tarfile.TarInfo('package/' + relative)
         info.mode = 0o644
         info.size = len(data)

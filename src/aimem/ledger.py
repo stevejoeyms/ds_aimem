@@ -209,8 +209,9 @@ class MemoryStore:
             conds.append(_eligible())
         rows: list[dict] = []
         toks = self._tokenize(q)
-        if toks:
-            match = " ".join('"%s"' % t for t in toks.split())
+        unique_toks = list(dict.fromkeys(toks.split())) if toks else []
+        if unique_toks:
+            match = " ".join('"%s"' % t for t in unique_toks)
             sql = ("SELECT m.*, bm25(memory_fts) AS rank FROM memory_fts f"
                    " JOIN memory m ON m.memory_id = f.memory_id"
                    " WHERE memory_fts MATCH ?")
@@ -221,8 +222,14 @@ class MemoryStore:
                 rows = [dict(r) for r in self.conn.execute(sql, [match] + params + [limit])]
             except sqlite3.OperationalError:
                 rows = []
+            if not rows and len(unique_toks) > 1:
+                or_match = " OR ".join('"%s"' % t for t in unique_toks)
+                try:
+                    rows = [dict(r) for r in self.conn.execute(sql, [or_match] + params + [limit])]
+                except sqlite3.OperationalError:
+                    rows = []
         if not rows:  # LIKE 兜底（分词器换挡/特殊符号时）
-            words = [w for w in re.split(r"\s+", q) if w][:5]
+            words = list(dict.fromkeys([w for w in (unique_toks or re.split(r"\s+", q)) if w]))[:8]
             if words:
                 like_sql = ("SELECT m.* FROM memory m WHERE ("
                             + " OR ".join(["(m.value LIKE ? OR m.subject LIKE ? OR m.predicate LIKE ?)"] * len(words))

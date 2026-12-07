@@ -7,6 +7,9 @@ CJK 双字段(bigram)切分 —— 两字中文查询（如"北京"）在大词�
 from __future__ import annotations
 
 import re
+import warnings
+
+warnings.filterwarnings("ignore", category=SyntaxWarning, message=r"invalid escape sequence")
 
 try:
     import jieba

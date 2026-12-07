@@ -7,9 +7,11 @@ import subprocess
 import sys
 import tarfile
 
+import re
+
 HERE = Path(__file__).resolve().parent
 BASE_SHA = "282c636ef2066ac4882f4788106ee87124560e52f67f7c8cd8e06f424582ca3b"
-VERSION = "0.1.18"
+VERSION = re.search(r'__version__ = "([^"]+)"', (HERE.parent / "src/aimem/__init__.py").read_text(encoding="utf-8"))[1]
 MODULES = ("document_panel_worker", "document_local_cli", "document_directory", "document_local_worker", "document_once", "document_recall", "document_xlsx")
 WHEEL_TOPS = {"pypdf", "pypdf-6.12.2.dist-info", "docx", "python_docx-1.2.0.dist-info", "lxml", "lxml-6.1.3.dist-info", "openpyxl", "openpyxl-3.1.5.dist-info", "et_xmlfile", "et_xmlfile-2.0.0.dist-info"}
 

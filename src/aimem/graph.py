@@ -48,7 +48,7 @@ def _edge(conn, src, dst, rel, *, valid_from=None, valid_to=None, status="active
 def rebuild(conn: sqlite3.Connection, *, business_relations: bool = True, relations=None,
             kg_relations=None) -> dict:
     """原子替换派生表；台账事实、原文陈述、工具统计、LLM 实体关系是四类不同的边。"""
-    from .entity import canonical_map
+    from .entity import canonical_map, is_valid_entity_name
     from .relations import iter_evidence_relations
     with conn:
         conn.execute("DELETE FROM graph_edge")
@@ -58,11 +58,14 @@ def rebuild(conn: sqlite3.Connection, *, business_relations: bool = True, relati
         conn.execute("INSERT INTO graph_node VALUES('user','person','user','{}',?)", (now,))
         for r in conn.execute(
                 "SELECT * FROM memory WHERE status IN ('active','superseded') ORDER BY memory_id"):
+            val_name = amap.get(r["value"], r["value"])
+            if not is_valid_entity_name(val_name, max_len=None):
+                continue
             kind = PRED_KIND.get(r["predicate"], "fact")
             # 字符截断只用于显示，不能用于实体身份。
             attrs = {"scope": r["scope"], "predicate": r["predicate"],
                      "src": "llm" if str(r["source_type"]).startswith("llm:") else "rules"}
-            nid = _node(conn, kind, amap.get(r["value"], r["value"]), attrs, now)
+            nid = _node(conn, kind, val_name, attrs, now)
             sid = "user" if r["subject"] == "user" else _node(conn, "other", r["subject"], {}, now)
             support = dict(valid_from=r["valid_from"], valid_to=r["valid_to"],
                            status=r["status"], memory_id=r["memory_id"], updated_at=now)
@@ -76,6 +79,8 @@ def rebuild(conn: sqlite3.Connection, *, business_relations: bool = True, relati
         if relations is None:
             relations = iter_evidence_relations(conn, business_relations=business_relations)
         for r in relations:
+            if not (is_valid_entity_name(r["src"]) and is_valid_entity_name(r["dst"])):
+                continue
             sid = _entity_node(conn, r["src_kind"], r["src"], now)
             tid = _entity_node(conn, r["dst_kind"], r["dst"], now)
             _edge(conn, sid, tid, r["rel"], evidence_id=r["evidence_id"], updated_at=now)
@@ -84,6 +89,8 @@ def rebuild(conn: sqlite3.Connection, *, business_relations: bool = True, relati
             from .kg_extract import iter_edges
             kg_relations = iter_edges(conn)
         for r in kg_relations:
+            if not (is_valid_entity_name(r["src"]) and is_valid_entity_name(r["dst"])):
+                continue
             sid = _entity_node(conn, r["src_kind"], r["src"], now)
             tid = _entity_node(conn, r["dst_kind"], r["dst"], now)
             _edge(conn, sid, tid, r["rel"], evidence_id=r["evidence_id"], updated_at=now)
@@ -142,7 +149,8 @@ def query(conn: sqlite3.Connection, *, node=None, rel=None, depth=1, limit=80,
         base += " AND g.rel=?"
         params.append(rel)
     select = "SELECT g.*, m.scope, COALESCE(m.status,g.status) AS live_status" + base
-    order = " ORDER BY (g.src='user' OR g.dst='user'), g.rel, g.src, g.dst, g.edge_id LIMIT ?"
+    order = (" ORDER BY (g.src='user' OR g.dst='user'), g.rel, g.src, g.dst, g.edge_id LIMIT ?"
+             if node else " ORDER BY COALESCE(g.updated_at, '') DESC, g.edge_id LIMIT ?")
     edges = {}
     hops = {n: 0 for n in seed}
     parents = {}
@@ -182,7 +190,7 @@ def query(conn: sqlite3.Connection, *, node=None, rel=None, depth=1, limit=80,
         hops = {nid: distance for nid, distance in hops.items() if nid in visible}
         seed &= visible
     if not hops:
-        return {"nodes": [], "edges": []}
+        return {"nodes": [], "edges": [], "mode": "recent" if not node else "neighborhood"}
     marks = ",".join("?" for _ in hops)
     nodes = [dict(r, hop=hops[r["node_id"]]) for r in conn.execute(
         f"SELECT * FROM graph_node WHERE node_id IN ({marks}) ORDER BY kind,name,node_id", list(hops))]
@@ -198,6 +206,7 @@ def query(conn: sqlite3.Connection, *, node=None, rel=None, depth=1, limit=80,
             steps.append(edge_id)
         paths.append({"nodes": ids[::-1], "edges": steps[::-1]})
     return {"nodes": nodes, "edges": list(edges.values()), "paths": paths,
+            "mode": "recent" if not node else "neighborhood",
             "limit_reached": len(edges) == limit, "seed_ids": sorted(seed),
             "note": "邻接探索，不作传递推理；observation 是原文陈述，不等于当前已验证事实。"}
 

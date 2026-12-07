@@ -5,7 +5,16 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {test} = require('node:test');
 const vm = require('node:vm');
-const {JSDOM} = require(require.resolve('jsdom', {paths: [__dirname, path.resolve(__dirname, '../../dsh-owner-lab-alpha3')]}));
+let JSDOM = null;
+try {
+  ({JSDOM} = require(require.resolve('jsdom', {paths: [__dirname, path.resolve(__dirname, '..')]})));
+} catch (err) {
+  if (!err || err.code !== 'MODULE_NOT_FOUND') throw err;
+}
+if (!JSDOM) {
+  test('document panel UI tests (jsdom not installed; run npm install in dsh-plugin)', {skip: 'jsdom not installed'}, () => {});
+  return;
+}
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const good = value => ({ok: true, value});

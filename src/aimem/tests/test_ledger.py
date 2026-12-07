@@ -104,6 +104,13 @@ class LedgerTest(unittest.TestCase):
         with self.assertRaises(OSError):
             s.retract(mid, reason="undo")
 
+    def test_chinese_multi_token_or_fallback(self):
+        s = fresh_store()
+        mid, _, _ = s.add_memory(predicate="偏好", value="先给结论再展开",
+                                 source_type="dsh_chat", status="active")
+        hits = s.search("回答顺序偏好")
+        self.assertTrue(any(r["memory_id"] == mid for r in hits))
+
 
 if __name__ == "__main__":
     unittest.main()

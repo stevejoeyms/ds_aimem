@@ -76,7 +76,7 @@ class EvidenceRetrievalTest(unittest.TestCase):
                            excerpt="OTHER UAT validation plan")
         mail = self.email("CAC", "CAC UAT validation plan", "Body")["evidence_ids"][0]
         provider = Mock(return_value=[(mail, .99), (wrong_anchor, .99), (same_name, .99),
-                                      (low, .79), (vector, .88)])
+                                      (low, .49), (vector, .88)])
         hits = self.search("CAC UAT checklist", source_type="dsh", source_id="CAC", semantic=provider)
         self.assertEqual([(r["evidence_id"], r["match"]) for r in hits],
                          [(exact, "exact"), (lexical, "lexical"), (vector, "semantic")])
@@ -117,3 +117,17 @@ class EvidenceRetrievalTest(unittest.TestCase):
         self.assertEqual(names(build_server(api, register_memory_tools=False)), {"status"})
         self.assertNotIn("email_read", names(build_server(api)))
         self.assertIn("email_evidence_recall", names(build_server(api, register_email_recall=True)))
+
+    def test_semantic_score_threshold_default_and_override(self):
+        mid_hi = self.store.add_evidence(
+            kind="session_message", source_type="dsh", source_id="s-hi",
+            excerpt="数据库迁移方案讨论")
+        mid_lo = self.store.add_evidence(
+            kind="session_message", source_type="dsh", source_id="s-lo",
+            excerpt="无关的周末天气闲聊")
+        provider = lambda *_a, **_kw: [(mid_hi, 0.60), (mid_lo, 0.40)]
+        hits = self.search("完全不同的同义词", source_type="dsh", semantic=provider)
+        self.assertEqual([r["evidence_id"] for r in hits], [mid_hi])
+        strict_hits = self.search("完全不同的同义词", source_type="dsh",
+                                  semantic=provider, min_semantic_score=0.70)
+        self.assertEqual(strict_hits, [])

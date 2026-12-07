@@ -108,13 +108,15 @@ def ingest(cfg, store, *, body, raw_out, model_tag, h, key) -> dict:
     if not isinstance(data, dict):
         data = {}
 
+    from .entity import is_valid_entity_name
+
     entities, by_key = [], {}
     for it in [x for x in (data.get("entities") or []) if isinstance(x, dict)][:MAX_ENTITIES]:
         name = str(it.get("name") or "").strip()
         kind = KINDS.get(str(it.get("kind") or "").strip())
         quote = str(it.get("quote") or "").strip()
         nk = _norm(name)
-        if not (kind and name and len(name) <= 60 and quote and quote in body and name in quote):
+        if not (kind and is_valid_entity_name(name) and quote and quote in body and name in quote):
             continue
         if nk in by_key:
             continue

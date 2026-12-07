@@ -7,11 +7,32 @@
 """
 from __future__ import annotations
 
+import re
 import unicodedata
 
 from .util import now_iso
 
 AUTO_MERGE_LIMIT = 8   # 单个 canonical 的自动别名数上限
+
+_INVALID_ENTITY_PREFIX = ("{", "[", '"', "'", "$", "<", "#", "//", "/*")
+_JSON_KEY_SYNTAX = re.compile(r'["\']\s*:')
+_HAS_WORD_CHAR = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\u3400-\u4dbf]")
+
+
+def is_valid_entity_name(name: str, *, max_len: int | None = 60) -> bool:
+    """Reject JSON fragments, code lines, and empty/oversized strings as KG entity names."""
+    s = str(name or "").strip()
+    if not s or (max_len is not None and len(s) > max_len):
+        return False
+    if any(ch in s for ch in ("\r", "\n", "\t")):
+        return False
+    if s.startswith(_INVALID_ENTITY_PREFIX):
+        return False
+    if _JSON_KEY_SYNTAX.search(s):
+        return False
+    if not _HAS_WORD_CHAR.search(s):
+        return False
+    return True
 
 
 def norm_key(s) -> str:

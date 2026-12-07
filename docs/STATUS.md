@@ -6,14 +6,14 @@
 
 | 护栏 | 状态与边界 | 源码与验证入口 |
 | --- | --- | --- |
-| LLM 提取的事实不自动生效，也不作为偏好注入 | **已实现。** 先核对原文引句，再以 `candidate` 写入；`digest` 不会自动晋级 `llm:*` 候选。偏好快照只选规则可识别的已生效偏好，即使是旧版已经生效的 LLM 偏好也会排除。规则提取的自动晋级另有阈值；模型关系边是另一条派生路径，不属于事实晋级。 | [候选写入](../src/aimem/llm_extract.py#L68-L113)、[晋级筛选](../src/aimem/scheduler.py#L600-L620)、[偏好筛选回归](../src/aimem/tests/test_preferences.py#L50-L60) |
+| LLM 高置信事实自动生效，低置信进候选，且均不注入偏好 | **已实现。** 先核对原文引句，再以 `candidate` 写入；`digest` 中满足 `COALESCE(confidence, 0) >= 0.9` 的 `llm:*` 候选会自动晋级为 `active`（进入 `recall` 的 `memory` 段，无人工审核门槛）；低置信保持 `candidate`。偏好快照只选规则可识别的已生效偏好，即使是已生效的 LLM 偏好也会排除。规则提取的自动晋级另有阈值；模型关系边是另一条派生路径，不属于事实晋级。 | [候选写入](../src/aimem/llm_extract.py#L68-L113)、[晋级筛选](../src/aimem/scheduler.py)、[偏好筛选回归](../src/aimem/tests/test_preferences.py#L50-L60) |
 | 云端抽取只发送获准来源 | **已实现。** 定时同步中的事实与实体／关系抽取共享出站检查：默认关闭且白名单为空；即使配置放行，Outlook 和 XLSX 也会被硬拒绝。此约束针对抽取，不等于所有模型调用都在本地，也不约束宿主如何将聊天工具结果发给模型。 | [默认配置](../src/aimem/config.py#L63-L78)、[共享策略](../src/aimem/extraction_policy.py#L1-L15)、[双抽取器回归](../src/aimem/tests/test_kg_extract.py#L124-L153) |
 | Outlook 当轮同步与长期访问授权分离 | **插件同步入口已实现。** 本地先选定精确文件夹并启用访问；普通 `sync_now`（含用户安排的 Regular）默认不读邮箱，只有本轮显式传 `include_outlook=true` 且持锁后复查仍有授权，才同步。MCP 配置不能新增授权文件夹。按需邮件工具和旧 CLI 同步是独立入口；这个布尔参数不是宿主认证凭证。 | [授权及同步入口](../dsh-plugin/plugin_runtime.py#L57-L111)、[本地授权回归](../src/aimem/tests/test_outlook_setup.py)、[归档验证脚本](../dsh-plugin/e2e_release.py#L317-L364) |
 | 恢复旧备份后重放撤回 | **已实现，有前提。** 台账用确定性 ID 防止同一记录重导复活；恢复默认重放同一台账保留的库外日志，包含普通记忆撤回／拒绝和按证据撤回的决策、实验偏好。必须保留旁车日志且不禁用重放：只有数据库快照无法恢复之后发生的撤回；普通记忆事件若在快照中找不到对应记录会跳过。撤回不是清除已导出或已发给模型的副本。 | [重导检查](../src/aimem/ledger.py#L60-L90)、[恢复与重放](../src/aimem/backup.py#L152-L215)、[普通记忆](../src/aimem/tests/test_v11.py#L67-L90)、[决策](../src/aimem/tests/test_decision_restore.py#L16-L41)、[实验偏好](../src/aimem/tests/test_dreaming.py#L126-L146) |
 
 ## 图谱：有证据的派生索引，不是事实库
 
-- **已实现：** 图节点和边保存在同一个 SQLite 中，由台账、工具使用统计、原文规则和模型抽取结果派生。带证据的边可以回链，统计边不等于原文证据。CLI 与独立 MCP 支持查询；插件的主工具面没有登记 `memory_graph`。多跳是浏览关系，不是推导新事实。见[建图](../src/aimem/graph.py#L48-L93)、[查询](../src/aimem/graph.py#L105-L213)、[独立 MCP](../src/aimem/mcp_server.py#L217-L245)、[插件登记](../dsh-plugin/plugin_runtime.py#L284-L293)。
+- **已实现：** 图节点和边保存在同一个 SQLite 中，由台账、工具使用统计、原文规则和模型抽取结果派生。带证据的边可以回链，统计边不等于原文证据。CLI、独立 MCP 与 DSH 插件均已登记 `memory_graph`（插件侧为 `evidence_only` 只读）。多跳是浏览关系，不是推导新事实。见[建图](../src/aimem/graph.py#L48-L93)、[查询](../src/aimem/graph.py#L105-L213)、[独立 MCP](../src/aimem/mcp_server.py)、[插件登记](../dsh-plugin/plugin_runtime.py) 。
 - **试点：** 本地业务规则只覆盖特定表达，例如明确的 PRD 模板版本请求、有限的 SQL 表和匹配字段请求，不推断最终采用、执行记录或数据血缘。可选的 LLM 小本体已接入同步：关系类型有限，要求原文中出现引句及两端实体，图上只保留仍有证据的边。引用校验不证明模型正确理解了关系；不视为通用业务图谱。见[规则](../src/aimem/relations.py)、[模型校验](../src/aimem/kg_extract.py#L101-L173)、[图谱回归](../src/aimem/tests/test_graph_paths.py)、[小本体回归](../src/aimem/tests/test_kg_extract.py)。
 - **未完成：图表自身的增量更新。** 同步可以增量抽取原文关系，但 `graph.rebuild` 仍在事务里删除并重建整张节点表和边表。恢复、手动重建及 `digest` 可直接重算规则关系，不等于增量路径。见[同步接线](../src/aimem/scheduler.py#L537-L550)、[全量重建](../src/aimem/graph.py#L48-L55)、[消化入口](../src/aimem/scheduler.py#L686-L687)。
 
@@ -29,4 +29,4 @@
 ## 上线边界与验证
 
 - **本人私聊隔离仍未验收。** 插件源码已登记通用 `recall` 与按需邮件工具，并可注入偏好快照；这些接线不等于逐轮本人认证和出站受众隔离。受保护的原文与助手派生回答仍需宿主共同防止被定时、共享、委派或恢复入口重放。不要把维护接口、研究接线或提示词约定当作该权限保证。见[插件工具](../dsh-plugin/plugin_runtime.py#L284-L346)、[提示上下文](../dsh-plugin/index.js#L64-L79)、[本人私聊参考层](../src/aimem/owner_chat.py)。
-- **本次验证：** 从仓库根目录（已安装项目，或将 `src` 加入 `PYTHONPATH`）运行 `python -B -m unittest discover -s src/aimem/tests -q`，共 203 项，200 项通过、3 项跳过（2026-12-07 本机运行）。插件 JS 回归 10 项通过。未运行归档发布、真实邮箱或 Desktop／Regular 生产验收。
+- **本次验证：** Windows x64 + Harness Python 3.12.14 实测：`test_ledger + test_v11` 20 项通过、`src/aimem/tests` 205 项通过（3 项跳过）、`dsh-plugin` Python 5 项通过、Node 10 项通过、MCP stdio E2E 36 项通过、Outlook COM 8 项通过，DSH headless 真实宿主 `remember`/`recall` 验证通过。

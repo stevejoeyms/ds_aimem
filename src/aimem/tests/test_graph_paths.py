@@ -78,3 +78,20 @@ class GraphPathsTest(unittest.TestCase):
         self.assertEqual(len(r["edges"]), 3)
         self.assertEqual(len({e["dst"] for e in r["edges"]}), 2)
         self.assertEqual({e["scope"] for e in r["edges"]}, {"x", "y"})
+
+    def test_recent_mode_and_dirty_entity_filter(self):
+        from aimem.entity import is_valid_entity_name
+        self.assertFalse(is_valid_entity_name('"_comment": "abc"'))
+        self.assertFalse(is_valid_entity_name('$user" Write-Host'))
+        self.assertTrue(is_valid_entity_name("Orion"))
+        self.store.add_memory(predicate="事实", value="Orion", scope="orion",
+                              status="active", source_type="manual", evidence_id=self.ev)
+        self.store.add_memory(predicate="事实", value='"_comment": "ignored"', scope="orion",
+                              status="active", source_type="manual", evidence_id=self.ev)
+        self.project()
+        res = graph.query(self.conn, node=None, limit=5)
+        self.assertEqual(res.get("mode"), "recent")
+        self.assertTrue(res["edges"])
+        names = {n["name"] for n in res["nodes"]}
+        self.assertIn("Orion", names)
+        self.assertNotIn('"_comment": "ignored"', names)

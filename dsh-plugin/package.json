@@ -1,6 +1,6 @@
 {
   "name": "@local/aimem-memory",
-  "version": "0.1.13",
+  "version": "0.1.19",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -26,6 +26,9 @@
     "licenses",
     "THIRD-PARTY.md"
   ],
+  "devDependencies": {
+    "jsdom": "^29.0.0"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

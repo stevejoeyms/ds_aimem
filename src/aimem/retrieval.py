@@ -11,7 +11,7 @@ from .tokenizer import tokenize
 
 MAX_QUERY = 240
 MAX_HITS = 50
-MIN_SEMANTIC_SCORE = 0.80
+MIN_SEMANTIC_SCORE = 0.55
 _ASCII_WORD = re.compile(r"[a-z0-9_]", re.ASCII | re.I)
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _TERM = re.compile(r"[A-Za-z0-9]+(?:[_.-][A-Za-z0-9]+)*|[\u3400-\u9fff]+|[^\W\d_]+")
@@ -99,13 +99,22 @@ def dedupe_rows_by_source(rows, limit: int, max_per_source: int = 1):
 
 def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
                     semantic=None, diagnostics=None, session_messages_only=False,
-                    max_per_source: int | None = None):
+                    max_per_source: int | None = None,
+                    min_semantic_score: float | None = None):
     """Return literal phrase, then all-term, then optional high-score vector hits.
 
     semantic(query, source_type=..., source_id=..., limit=...) returns iterable
     (evidence_id, cosine) pairs, never trusted as records. Results are rejoined
     under exactly the same visibility filters. Providers must be local/approved.
     """
+    threshold = MIN_SEMANTIC_SCORE
+    if min_semantic_score is not None:
+        try:
+            val = float(min_semantic_score)
+            if math.isfinite(val):
+                threshold = max(0.0, min(1.0, val))
+        except (TypeError, ValueError):
+            pass
     q = _SPACE.sub(" ", (query or "").strip())
     if not q or len(q) > MAX_QUERY or not _TERM.search(q):
         return []
@@ -150,7 +159,7 @@ def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
             for eid, score in islice(semantic(q, source_type=source_type, source_id=source_id,
                                                limit=MAX_HITS), MAX_HITS):
                 if (isinstance(eid, str) and eid not in seen and isinstance(score, (float, int))
-                        and math.isfinite(score) and MIN_SEMANTIC_SCORE <= score <= 1.0):
+                        and math.isfinite(score) and threshold <= score <= 1.0):
                     scores[eid] = max(score, scores.get(eid, 0))
         except Exception:
             scores.clear()

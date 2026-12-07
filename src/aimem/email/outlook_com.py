@@ -38,6 +38,24 @@ def _received_utc(item):
     return value.replace(tzinfo=timezone.utc)
 
 
+def _safe_received_utc(item) -> datetime | None:
+    """Return UTC datetime via MAPI PT_SYSTIME, or convert local ReceivedTime cleanly."""
+    try:
+        return _received_utc(item)
+    except Exception:
+        received = getattr(item, "ReceivedTime", None)
+        if received is None:
+            return None
+        if isinstance(received, datetime):
+            # Strip any bogus COM tzinfo (pywin32 often tags local wall-clock as UTC).
+            naive = datetime(
+                received.year, received.month, received.day,
+                received.hour, received.minute, received.second, received.microsecond,
+            )
+            return naive.astimezone().astimezone(timezone.utc)
+        return None
+
+
 def _retryable(exc):
     return _hresult(exc) & 0xffffffff in _RETRYABLE
 
@@ -209,10 +227,11 @@ class OutlookCOMBackend(EmailBackend):
                     continue   # 会议请求等非邮件条目
                 if q and q not in subj.lower() and q not in body.lower():
                     continue
+                rec = _safe_received_utc(item)
                 hits.append(EmailHit(
                     entry_id=str(item.EntryID), subject=clip(subj, 200),
                     sender=str(item.SenderName or ""),
-                    received=str(item.ReceivedTime or ""),
+                    received=rec.isoformat() if rec is not None else str(item.ReceivedTime or ""),
                     excerpt=clip(body, 150), folder=str(folder)))
             return hits
         return self._runner.submit(
@@ -245,10 +264,11 @@ class OutlookCOMBackend(EmailBackend):
                     if item.Class != _OL_MAIL:
                         scan.skipped_non_mail += 1
                         continue
+                    rec = _safe_received_utc(item)
                     hit = EmailHit(entry_id=str(item.EntryID or ""),
                                    subject=clip(str(item.Subject or ""), 200),
                                    sender=str(item.SenderName or ""),
-                                   received=str(item.ReceivedTime or ""),
+                                   received=rec.isoformat() if rec is not None else str(item.ReceivedTime or ""),
                                    folder=str(folder))
                     if not hit.entry_id:
                         raise ValueError("Outlook mail EntryID is missing")
@@ -343,7 +363,7 @@ class OutlookCOMBackend(EmailBackend):
                 item = ns.GetItemFromID(str(entry_id))
             if item.Class != _OL_MAIL:
                 raise NotMailItem("Outlook entry is not a MailItem")
-            received = _received_utc(item) if _window is not None else item.ReceivedTime
+            received = _received_utc(item) if _window is not None else _safe_received_utc(item)
             if _window is not None and not _window.start <= received < _window.end:
                 raise ValueError("Outlook mail is outside the authorized time window")
             body = str(item.Body or "")
@@ -359,7 +379,8 @@ class OutlookCOMBackend(EmailBackend):
             return EmailFull(
                 entry_id=str(entry_id), subject=str(item.Subject or ""),
                 sender=str(item.SenderName or item.SenderEmailAddress or ""),
-                to=str(item.To or ""), received=str(received or ""),
+                to=str(item.To or ""),
+                received=received.isoformat() if received is not None else str(item.ReceivedTime or ""),
                 body=body[:bound], folder="",
                 directory_sender=directory_sender, body_truncated=len(body) > bound)
         return self._runner.submit(

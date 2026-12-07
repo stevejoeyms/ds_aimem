@@ -1,6 +1,10 @@
 """DSH-only MCP entry: explicit source setup and one-shot maintenance."""
 from __future__ import annotations
 
+import warnings
+
+warnings.filterwarnings("ignore", category=SyntaxWarning, message=r"invalid escape sequence")
+
 import os
 import sys
 from pathlib import Path
@@ -100,7 +104,7 @@ def sync_now(provider: str = "", model: str = "", *, include_outlook: bool = Fal
             # the lock. Never sync using the pre-lock Outlook grant.
             latest, _ = load_local()
             if latest.db_path.resolve() != cfg.db_path.resolve():
-                return {"status": "busy", "outcome": "not_started"}
+                return {"status": "busy", "outcome": "not_started", "retry_after_ms": 3000}
             if include_outlook is True:
                 if not _outlook_access(latest.email):
                     return {"status": "not_configured", "outcome": "not_started",
@@ -108,7 +112,7 @@ def sync_now(provider: str = "", model: str = "", *, include_outlook: bool = Fal
                 latest.email["sync_enabled"] = True
             return _sync_and_record(latest, provider=provider, model=model)
     except SyncBusy:
-        return {"status": "busy", "outcome": "not_started"}
+        return {"status": "busy", "outcome": "not_started", "retry_after_ms": 3000}
 
 
 def _sync_and_record(cfg, *, provider: str = "", model: str = ""):
@@ -173,6 +177,7 @@ OUTLOOK_SETUP_HINT = ("先在本机配置里选定确切的 Outlook 文件夹，
 
 
 _PASSIVE_SYNC_LOCK = None
+_EMBED_LOCK = None
 
 
 def _get_passive_lock():
@@ -183,11 +188,22 @@ def _get_passive_lock():
     return _PASSIVE_SYNC_LOCK
 
 
+def _get_embed_lock():
+    global _EMBED_LOCK
+    if _EMBED_LOCK is None:
+        import threading
+        _EMBED_LOCK = threading.Lock()
+    return _EMBED_LOCK
+
+
 def maybe_start_passive_sync(cfg, *, interval_hours: float | None = None,
+                             retry_hours: float = 1.0, delay_s: float | None = None,
                              runner=None) -> bool:
-    """Spawn a non-blocking daemon sync if last_success_at is missing or stale."""
+    """Spawn a non-blocking daemon sync if last_success_at is missing/stale and not in failure backoff."""
     import os
+    import random
     import threading
+    import time
     from datetime import datetime, timezone
     from aimem.db import connect, init_db
     from sync_receipt import read
@@ -203,32 +219,44 @@ def maybe_start_passive_sync(cfg, *, interval_hours: float | None = None,
     lock = _get_passive_lock()
     if not lock.acquire(blocking=False):
         return False
+
+    def _within_window(iso_ts: str | None, hours: float) -> bool:
+        if not iso_ts or hours <= 0:
+            return False
+        try:
+            ts = datetime.fromisoformat(iso_ts.replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            return (datetime.now(timezone.utc) - ts).total_seconds() / 3600.0 < hours
+        except ValueError:
+            return False
+
+    has_receipt = False
     try:
         conn = connect(cfg.db_path)
         init_db(conn)
         try:
-            last = read(conn).get("last_success_at")
+            rec = read(conn)
         finally:
             conn.close()
-        if last:
-            try:
-                ts = datetime.fromisoformat(last.replace("Z", "+00:00"))
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
-                age_hours = (datetime.now(timezone.utc) - ts).total_seconds() / 3600.0
-                if age_hours < interval_hours:
-                    lock.release()
-                    return False
-            except ValueError:
-                pass
+        has_receipt = rec.get("latest") is not None
+        if _within_window(rec.get("last_success_at"), interval_hours):
+            lock.release()
+            return False
+        if _within_window(rec.get("last_attempt_at"), retry_hours):
+            lock.release()
+            return False
     except Exception:
         lock.release()
         return False
 
+    wait_s = (random.uniform(5.0, 15.0) if has_receipt else 0.0) if delay_s is None else max(0.0, float(delay_s))
     fn = runner or (lambda: sync_now(include_outlook=False))
 
     def _run():
         try:
+            if wait_s > 0:
+                time.sleep(wait_s)
             fn()
         except Exception as exc:
             print(f"aimem passive sync failed: {type(exc).__name__}", file=sys.stderr)
@@ -394,10 +422,17 @@ class LocalApi(Api):
         if not terms:
             return [], []
         matched_nodes = []
+        _entity_kinds = (
+            "project", "person", "system", "table", "field", "document",
+            "sql_table", "sql_column", "prd", "prd_template",
+            "prd_template_version", "database", "technology", "model",
+            "tool", "package",
+        )
+        kind_marks = ",".join("?" for _ in _entity_kinds)
         for term in terms:
             rows = self.conn.execute(
-                "SELECT name FROM graph_node WHERE name LIKE ? LIMIT 3",
-                (f"%{term}%",)).fetchall()
+                f"SELECT name FROM graph_node WHERE kind IN ({kind_marks}) AND length(name) <= 60 AND name LIKE ? LIMIT 3",
+                (*_entity_kinds, f"%{term}%")).fetchall()
             for r in rows:
                 if r["name"] not in matched_nodes:
                     matched_nodes.append(r["name"])
@@ -439,9 +474,36 @@ class LocalApi(Api):
         if pred == "偏好" or note_key in ("language", "verbosity", "answer_order"):
             preferences.write(self.cfg, self.conn)
             pref_updated = True
+        embedded_state = "disabled"
+        if status == "active" and self._can_embed():
+            embedded_state = "pending"
+            import copy
+            import threading
+            from contextlib import nullcontext
+            from aimem.db import connect
+            from aimem.embed import embed_memory
+
+            cfg_copy = copy.copy(self.cfg)
+            cfg_copy.embedding = dict(self.cfg.embedding or {})
+            embed_text = f"user {pred} {val}".strip()
+
+            def _embed_one():
+                try:
+                    with _get_embed_lock():
+                        ctx = nullcontext() if cfg_copy.embedding.get("base_url") else local_embedding(cfg_copy)
+                        with ctx:
+                            c = connect(cfg_copy.db_path)
+                            try:
+                                embed_memory(cfg_copy, c, mid, embed_text)
+                            finally:
+                                c.close()
+                except Exception as exc:
+                    print(f"aimem remember embed failed: {type(exc).__name__}", file=sys.stderr)
+
+            threading.Thread(target=_embed_one, name="aimem-remember-embed", daemon=True).start()
         return {"status": "remembered" if status == "active" else status,
                 "memory_id": mid, "inserted": inserted, "predicate": pred,
-                "preference_snapshot_updated": pref_updated, "embedded": False}
+                "preference_snapshot_updated": pref_updated, "embedded": embedded_state}
 
     def recall(self, query: str, scope: str = "", limit: int = 3) -> dict:
         from contextlib import nullcontext
@@ -450,11 +512,14 @@ class LocalApi(Api):
 
         n = max(1, min(int(limit or 3), 5))
         can_embed = self._can_embed()
+        min_score = (self.cfg.embedding or {}).get("min_semantic_score")
         embed_ctx = local_embedding(self.cfg) if (can_embed and not (self.cfg.embedding or {}).get("base_url")) else nullcontext()
         with embed_ctx:
             semantic_fn = self._semantic_evidence if can_embed else None
-            ev_non_mail = self.evidence_search(query, limit=n * 2, semantic=semantic_fn, max_per_source=1)
-            ev_mail = self.email_evidence_recall(query, limit=n, semantic=semantic_fn, max_per_source=1)
+            ev_non_mail = self.evidence_search(query, limit=n * 2, semantic=semantic_fn, max_per_source=1,
+                                               min_semantic_score=min_score)
+            ev_mail = self.email_evidence_recall(query, limit=n, semantic=semantic_fn, max_per_source=1,
+                                                 min_semantic_score=min_score)
             combined_ev = list(ev_non_mail.get("results") or []) + list(ev_mail.get("results") or [])
             kg_edges, kg_ev = self._kg_hits(query, limit=n * 2)
             if combined_ev or kg_ev:
@@ -550,7 +615,8 @@ def main():
         """Run one incremental local sync + decision projection + graph/index refresh. Call only on explicit
         user request, including a user-configured Regular. Outlook is skipped by default, even if mail
         tools are authorized. Set include_outlook=true only if the user explicitly requested Outlook sync
-        for this run and exact Outlook folders are already authorized. No task is created or edited."""
+        for this run and exact Outlook folders are already authorized. If status='busy' with retry_after_ms,
+        wait briefly and retry once. No task is created or edited."""
         try:
             return sync_now(provider=provider, model=model, include_outlook=include_outlook)
         except Exception as exc:

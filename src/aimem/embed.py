@@ -126,6 +126,27 @@ def _embed_texts(ep: dict, texts: list, *, query: bool = False) -> list:
     return out
 
 
+def embed_memory(cfg, conn, memory_id: str, text: str) -> bool:
+    """Embed a single active memory row into memory_embedding; returns True on write."""
+    ep = _ep(cfg)
+    if not ep or not memory_id or not (text or "").strip():
+        return False
+    vec = _embed_texts(ep, [text.strip()])[0]
+    dim = ep.get("dim") or len(vec)
+    if len(vec) != dim:
+        raise RuntimeError("embeddings dim mismatch")
+    blob = struct.pack("<%df" % dim, *vec)
+    with conn:
+        conn.execute(
+            "INSERT INTO memory_embedding(memory_id, model, dim, vec, updated_at)"
+            " VALUES(?,?,?,?,?)"
+            " ON CONFLICT(memory_id) DO UPDATE SET model=excluded.model, dim=excluded.dim,"
+            " vec=excluded.vec, updated_at=excluded.updated_at",
+            (memory_id, ep["space"], dim, blob, now_iso()),
+        )
+    return True
+
+
 def build(cfg, conn) -> dict:
     """为 active 记忆建向量；本地 BGE 仅补齐未索引或向量无效的行。"""
     ep = _ep(cfg)

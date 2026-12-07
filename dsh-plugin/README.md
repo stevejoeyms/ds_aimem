@@ -1,24 +1,29 @@
-# aimem · DeepSeek Harness 本地个人记忆 0.1.18
+# aimem · DeepSeek Harness 本地个人记忆 0.1.19
 
 拟验收环境：Windows x64、DeepSeek Harness Desktop 0.2.2-rc.5。单文件包带 MCP、SQLite 检索、图谱和本地 BGE，复用 Harness Python 3.12。包内不含个人数据库、邮件、历史或密钥。
 
 ## 导入与使用
 
-1. Harness → 插件 → 添加插件 → 安装第三方插件，填写 aimem-memory-0.1.18-win-x64.tgz 的绝对路径，不用解压。
-2. 直接说「增量同步一次本地记忆，只报统计」；@aimem 仍是可选快捷入口，不是权限控制。同步不会创建定时任务。
-3. mcp__aimem_local__status 可看最后一次尝试、最后成功、无变化、部分失败、向量与偏好快照状态。模型可用 recall 查本机台账原文；邮件只能点名读（email_search / email_read / email_ingest）。已有旧 MCP 不受这份配置控制。
+1. **全新安装**：Harness → 插件 → 添加插件 → 安装第三方插件，填写 `aimem-memory-0.1.19-win-x64.tgz` 的绝对路径，不用解压。
+2. **覆盖升级（避免 Windows 文件占用 `EPERM`）**：完全退出 DSH Desktop 后执行（或先在 UI 卸载旧版、重启 Desktop 后再装新包）：
+   ```powershell
+   dsh plugin --profile desktop remove @local/aimem-memory
+   dsh plugin --profile desktop add '<绝对路径>\aimem-memory-0.1.19-win-x64.tgz'
+   ```
+3. 直接说「增量同步一次本地记忆，只报统计」；@aimem 仍是可选快捷入口，不是权限控制。同步不会创建定时任务。
+4. `mcp__aimem_local__status` 可看最后一次尝试、最后成功、无变化、部分失败、向量与偏好快照状态。模型可用 `recall` 查本机台账原文；邮件只能点名读（`email_search` / `email_read` / `email_ingest`）。已有旧 MCP 不受这份配置控制。
 
 本包提供 `remember` 与 `recall` 工具：明确表达偏好、要求或事实时可通过 `remember` 即时入库；普通对话里提到此前聊过、决定过、约定过的事或已消化入库的邮件时，由模型自行决定调用 `recall`（融合字面/FTS5、本地 BGE 向量、图谱邻域并按来源去重），返回最多三条带出处原文与已生效结论。**被引用的原文会进入当前对话、随会话保存，并跟着分享或导出一起走**，和把内容贴进聊天是同一种代价。未入库的 Outlook 邮件仍需本地选定文件夹后再同步或点名读取。是否调用取决于模型判断，不是硬性保证。升级不改写配置，也不删除本地台账。
 
 本机 CLI 可按证据查询；同步回执的 `vector_index_ready` 仅表示本地索引刷新成功，不代表聊天授权。
 
-### 实体与关系（0.1.18）
+### 实体与关系（0.1.19）
 
 同步时可用你自己的模型从会话里抽实体与有向关系，落进派生图谱。本体是封闭的（项目、人、系统、表、字段、文档），关系也是封闭的（参与、负责、依赖、确认、改期、引用）；不做开放域抽取。每条实体和关系必须带逐字原句，原句在原文里找不到就整条丢弃；关系两端必须同时是本次抽到的实体。实体只做字面归一（大小写、空白、NFC）和显式别名，**不做相似度自动合并、不做后缀裁剪**（“客户A中心”不会并成“CAC”）。冲突并列保留，不裁决成唯一结论。抽取结果是派生数据：证据被删，边随之消失；图谱只重建不手改。
 
-用哪个模型由你定：默认跟随 `~/.aimem/config.json` 的 `llm.provider` / `llm.model`，可从 DSH 供应商注册表解析 baseURL 和 key（key 只在内存里，不写进 aimem 配置）。单次换模型用 `sync_now(provider="…", model="…")`，结果按模型分别记账、并列保留。不想把会话发给模型，就把 `llm.enabled` 设为 false（默认关闭；插件尊重你的配置，不会自己打开）。抽取失败自动退回规则关系，不影响同步。
+用哪个模型由你定：默认跟随 `~/.aimem/config.json` 的 `llm.provider` / `llm.model`，可从 DSH 供应商注册表解析 baseURL 和 key（key 只在内存里，不写进 aimem 配置）。单次换模型用 `sync_now(provider="…", model="…")`，结果按模型分别记账、并列保留。不想把会话发给模型，就把 `llm.enabled` 设为 false（默认关闭；插件尊重你的配置，不会自己打开）。注意：开启 `llm.enabled` 后，**被动每日同步也会执行 `llm_extract` / `kg_extract`，会产生模型调用费用**。抽取失败自动退回规则关系，不影响同步。
 
-云端抽取默认不发送任何来源。只需在现有 `llm` 配置中加 `"allowed_sources": ["dsh"]`（例：只允许 DSH），并设 `"enabled": true`。允许项的粒度是采集源；请勿把混有不应外发内容的采集源加入。Outlook 与通用 xlsx 不允许走这条抽取路径。模型抽出的事实是候选，不会自动生效，也不会注入偏好；不要求人工审核。旧偏好快照会在新版本中失效，下一次同步重建。
+云端抽取默认不发送任何来源。只需在现有 `llm` 配置中加 `"allowed_sources": ["dsh"]`（例：只允许 DSH），并设 `"enabled": true`。允许项的粒度是采集源；请勿把混有不应外发内容的采集源加入。Outlook 与通用 xlsx 不允许走这条抽取路径。模型抽出的事实先以 `candidate` 写入，其中由模型自报置信度 `>= 0.9` 且原文引句校验通过的事实会在 `digest` 时**自动晋级为 `active`**（进入 `recall` 的 `memory` 段，但**不会**注入偏好快照），低置信候选保留为 `candidate`；可通过 `auto_promote_threshold` 或配置收紧，不要求人工审核。旧偏好快照会在新版本中失效，下一次同步重建。
 
 图谱支持只读 `memory_graph(evidence_only=True)` 在聊天中按需查询，也可用于本地关系排查、核对原句和导出：例如 `aimem graph --node "报价系统" --rel "依赖" --depth 2 --evidence-only`。普通聊天的 `recall` 同时融合 1–2 跳图谱邻域与证据/台账检索。
 
