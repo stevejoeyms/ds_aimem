@@ -68,12 +68,17 @@ class Config:
         "model": "",
         "timeout_s": 90,
         "max_batch_chars": 6000,
+        "allowed_sources": [],     # 仅明确列出的采集源可发送给抽取模型
         "concurrency": 4,          # LLM 提取并发数（写库仍串行加锁）
         "extract": {
             "enabled": True,
-            "auto_threshold": 0.75,   # LLM 候选置信度 >= 此值才即时 active，其余等 digest
             "exclude_sources": ["email_outlook", "generic_xlsx"],
         },
+        # 实体/关系抽取（封闭本体）。provider/model 留空则跟随上面的 llm.provider/model。
+        "extract_kg": {"enabled": True, "provider": "", "model": ""},
+    })
+    preferences: dict = field(default_factory=lambda: {
+        "enabled": True,             # 关闭后不生成偏好快照、不注入会话
     })
     embedding: dict = field(default_factory=lambda: {
         "enabled": True,             # 端点不支持 /embeddings 会自动降级
@@ -85,6 +90,8 @@ class Config:
         "keep": 7,
         "daily": True,
     })
+    decisions: dict = field(default_factory=lambda: {"projects": {}})
+    graph_business_relations: bool = True
     retention_days: int = 0          # evidence 保留天数；0 = 不清理（默认只 dry-run 报告）
 
     def __post_init__(self):
@@ -121,9 +128,12 @@ class Config:
             "email": self.email,
             "serve": self.serve,
             "llm": self.llm,
+            "preferences": self.preferences,
             "embedding": self.embedding,
             "backup": self.backup,
             "retention_days": self.retention_days,
+            "graph_business_relations": self.graph_business_relations,
+            "decisions": self.decisions,
         }
         (self.home / "config.json").write_text(
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

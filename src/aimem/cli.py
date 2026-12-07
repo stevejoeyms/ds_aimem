@@ -38,6 +38,20 @@ def main(argv=None) -> int:
     p = sub.add_parser("status", help="台账状态")
     p.add_argument("--json", action="store_true")
 
+    p = sub.add_parser("evidence", help="本地查询带出处的会话或邮件证据")
+    p.add_argument("query")
+    p.add_argument("--source-type", default=None, help="显式传 email_outlook 才检索邮件")
+    p.add_argument("--source-id", default=None)
+    p.add_argument("--limit", type=int, default=10)
+
+    p = sub.add_parser("decision", help="本地查项目决策、撤销证据（不发送给模型）")
+    decision = p.add_subparsers(dest="decision_action", required=True)
+    d = decision.add_parser("show")
+    d.add_argument("project")
+    d.add_argument("issue")
+    d = decision.add_parser("retract-evidence")
+    d.add_argument("evidence_id")
+
     p = sub.add_parser("search", help="检索记忆（FTS + 可选向量/查询扩展融合）")
     p.add_argument("query")
     p.add_argument("--scope", default=None)
@@ -111,7 +125,13 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("doctor", help="环境体检（依赖/数据源/LLM/Outlook/备份）")
 
-    args, _ = ap.parse_known_args(argv)
+    from .email.local_setup import add_commands, run_command
+    add_commands(sub)
+    args, unknown = ap.parse_known_args(argv)
+    if args.cmd == "outlook":
+        if unknown:
+            ap.error("unexpected arguments to outlook command")
+        return run_command(args)
     if args.version:
         print("aimem %s" % __version__)
         return 0
@@ -131,14 +151,18 @@ def main(argv=None) -> int:
         return 0
 
     if args.cmd == "sync":
-        from .scheduler import sync
-        s = sync(cfg, sources=args.sources, full=args.full)
-        if args.digest:
-            from .scheduler import digest
-            s["digest"] = digest(cfg)
-        if (cfg.embedding or {}).get("provider") == "local-bge":
-            from .scheduler import refresh_local_index
-            print("embedding:", _j(refresh_local_index(cfg)))
+        from .scheduler import sync, digest, refresh_local_index
+        from .sync_lock import SyncBusy, sync_lock
+        try:
+            with sync_lock(cfg.db_path):
+                s = sync(cfg, sources=args.sources, full=args.full)
+                if args.digest:
+                    s["digest"] = digest(cfg)
+                if (cfg.embedding or {}).get("provider") == "local-bge":
+                    print("embedding:", _j(refresh_local_index(cfg)))
+        except SyncBusy as exc:
+            print(str(exc))
+            return 75
         for name, st in s["sources"].items():
             print("[%s] files=%s parsed=%s skipped=%s errors=%s candidates=%s"
                   " inserted=%s"
@@ -176,6 +200,33 @@ def main(argv=None) -> int:
               % (st["db_path"], st["db_bytes"], st["last_sync"],
                  st["tokenizer"], st["mcp_sdk"], st.get("llm", "disabled"),
                  st.get("last_backup"), json.dumps(st["counts"], ensure_ascii=False)))
+        return 0
+
+    if args.cmd == "evidence":
+        from contextlib import closing
+        from .db import connect, init_db
+        from .retrieval import search_evidence
+        with closing(connect(cfg.db_path)) as conn:
+            init_db(conn)
+            print(_j(search_evidence(conn, args.query, source_type=args.source_type,
+                                     source_id=args.source_id, limit=args.limit)))
+        return 0
+
+    if args.cmd == "decision":
+        from contextlib import closing
+        from .db import connect, init_db
+        from . import decisions
+        with closing(connect(cfg.db_path)) as conn:
+            init_db(conn)
+            with conn:
+                decisions.init(conn)
+                if args.decision_action == "show":
+                    result = decisions.get_issue(conn, args.project, args.issue)
+                else:
+                    from . import backup
+                    result = decisions.retract_evidence(conn, args.evidence_id)
+                    backup.record_decision_revocation(cfg, args.evidence_id)
+        print(_j(result))
         return 0
 
     if args.cmd == "search":
@@ -301,7 +352,7 @@ def main(argv=None) -> int:
             print("exported: %s" % path)
             return 0
         if args.rebuild:
-            print(_j(graph.rebuild(conn)))
+            print(_j(graph.rebuild(conn, business_relations=cfg.graph_business_relations)))
             return 0
         res = graph.query(conn, node=args.node, rel=args.rel, depth=args.depth,
                           evidence_only=args.evidence_only, include_user=args.through_user,
@@ -328,13 +379,13 @@ def main(argv=None) -> int:
                 print(str(exc), file=sys.stderr)
                 return 2
             from . import graph as _g
-            print(_j(_g.rebuild(conn)))
+            print(_j(_g.rebuild(conn, business_relations=cfg.graph_business_relations)))
             return 0
         if args.merge:
             alias, canonical = args.merge
             ok = entity.merge(conn, alias, canonical)
             from . import graph as _g
-            stats = _g.rebuild(conn)
+            stats = _g.rebuild(conn, business_relations=cfg.graph_business_relations)
             print("merge %s -> %s: %s\ngraph: %s" % (alias, canonical, ok, _j(stats)))
             return 0
         if args.rebuild:
@@ -374,19 +425,22 @@ def main(argv=None) -> int:
         from datetime import timedelta
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(days=days)).isoformat(timespec="seconds")
-        total = conn.execute(
-            "SELECT COUNT(*) FROM evidence WHERE created_at < ?", (cutoff,)).fetchone()[0]
+        from . import decisions
+        decisions.init(conn)
+        eligible = ("created_at < ? AND NOT EXISTS (SELECT 1 FROM decision_event d"
+                    " WHERE d.evidence_id=evidence.evidence_id)")
+        total = conn.execute("SELECT COUNT(*) FROM evidence WHERE " + eligible, (cutoff,)).fetchone()[0]
         if not args.apply:
             sample = [dict(r) for r in conn.execute(
                 "SELECT evidence_id, source_type, created_at FROM evidence"
-                " WHERE created_at < ? ORDER BY created_at LIMIT 5", (cutoff,))]
+                " WHERE " + eligible + " ORDER BY created_at LIMIT 5", (cutoff,))]
             print("dry-run: %d 条证据早于 %dd（--apply 执行）" % (total, days))
             for s in sample:
                 print("  %s %s %s" % (s["evidence_id"][:10], s["source_type"],
                                        str(s["created_at"])[:19]))
             return 0
         ids = [r[0] for r in conn.execute(
-            "SELECT evidence_id FROM evidence WHERE created_at < ?", (cutoff,))]
+            "SELECT evidence_id FROM evidence WHERE " + eligible, (cutoff,))]
         for eid in ids:
             conn.execute("DELETE FROM memory_evidence WHERE evidence_id=?", (eid,))
             for rid in [r[0] for r in conn.execute(

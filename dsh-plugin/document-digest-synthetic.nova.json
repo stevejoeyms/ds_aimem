@@ -1,0 +1,15 @@
+{
+  "content_id": "c555fdfdaec9704994fb2fc31ac410904f354168b7660112637ce0904888542e",
+  "points": [
+    {
+      "locator": "line:3",
+      "quote": "A 项目的 UAT 日期已确认改为周四。",
+      "summary": "A 项目 UAT 日期已确认改为周四"
+    },
+    {
+      "locator": "line:4",
+      "quote": "B 项目的 UAT 日期仍待确认。",
+      "summary": "B 项目 UAT 日期仍待确认"
+    }
+  ]
+}

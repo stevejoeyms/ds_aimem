@@ -6,3 +6,23 @@ dist/
 .venv/
 .pytest_cache/
 .demo/
+/dsh-plugin/build-assets/
+
+# Local runtime data and package artifacts
+.aimem/
+.dsh/
+.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
+*.log
+*.tgz
+*.whl
+*.onnx
+prompt-preferences.json

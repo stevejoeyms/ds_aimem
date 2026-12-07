@@ -117,21 +117,34 @@ def _dsh_credentials() -> dict:
     return out
 
 
-def resolve(llm_cfg: dict) -> dict:
-    """解析出 {base_url, api_key, model}；解析不了抛 LLMError。结果带缓存。"""
+def resolve(llm_cfg: dict, *, provider: str = None, model: str = None) -> dict:
+    """解析出 {base_url, api_key, model}；解析不了抛 LLMError。结果带缓存。
+
+    provider/model 是单次调用的显式覆盖（“这次换别的模型”），优先级高于环境
+    变量与配置；只覆盖本次调用，不写回任何配置。
+    """
     llm_cfg = llm_cfg or {}
     env = os.environ
+    want_provider = (provider or "").strip()
+    want_model = (model or "").strip()
     ck = (llm_cfg.get("provider"), llm_cfg.get("base_url"), llm_cfg.get("api_key"),
-          llm_cfg.get("model"),
+          llm_cfg.get("model"), want_provider, want_model,
           env.get("AIMEM_LLM_PROVIDER"), env.get("AIMEM_LLM_BASE_URL"),
           env.get("AIMEM_LLM_API_KEY"), env.get("AIMEM_LLM_MODEL"))
     if ck in _CACHE:
         return _CACHE[ck]
 
-    base = (env.get("AIMEM_LLM_BASE_URL") or llm_cfg.get("base_url") or "").rstrip("/")
-    key = env.get("AIMEM_LLM_API_KEY") or llm_cfg.get("api_key") or ""
-    model = env.get("AIMEM_LLM_MODEL") or llm_cfg.get("model") or ""
-    provider = env.get("AIMEM_LLM_PROVIDER") or llm_cfg.get("provider") or ""
+    if want_provider:
+        # 显式 provider 压过 env/config 的 base_url+key：仍走 DSH 注册表取地址与
+        # key，key 只在内存里用。
+        base, key = "", ""
+        model = want_model or llm_cfg.get("model") or ""
+        provider = want_provider
+    else:
+        base = (env.get("AIMEM_LLM_BASE_URL") or llm_cfg.get("base_url") or "").rstrip("/")
+        key = env.get("AIMEM_LLM_API_KEY") or llm_cfg.get("api_key") or ""
+        model = want_model or env.get("AIMEM_LLM_MODEL") or llm_cfg.get("model") or ""
+        provider = env.get("AIMEM_LLM_PROVIDER") or llm_cfg.get("provider") or ""
 
     if not base:
         if not provider:
@@ -161,8 +174,9 @@ def resolve(llm_cfg: dict) -> dict:
 
 
 def chat(llm_cfg: dict, messages: list, *, max_tokens: int = 2000,
-         temperature: float = 0.2, timeout_s: int = 90) -> str:
-    ep = resolve(llm_cfg)
+         temperature: float = 0.2, timeout_s: int = 90,
+         provider: str = None, model: str = None) -> str:
+    ep = resolve(llm_cfg, provider=provider, model=model)
     body = {"model": ep["model"], "messages": messages,
             "max_tokens": int(max_tokens), "temperature": float(temperature)}
     req = urllib.request.Request(

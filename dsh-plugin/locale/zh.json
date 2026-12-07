@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "aimem · 个人记忆",
+    "description": "在聊天中输入 @aimem，查询本地会话记忆和可溯源知识图谱，或执行一次增量同步。支持本地 BGE 和可选经典 Outlook；定时由 Harness 管理。"
+  }
+}

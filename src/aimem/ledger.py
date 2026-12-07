@@ -59,7 +59,7 @@ class MemoryStore:
     # ---------------- memory ----------------
     def add_memory(self, *, predicate, value, subject="user", scope="global", project=None,
                    status="candidate", confidence=0.5, source_type, source_id=None,
-                   evidence_id=None, note=None, batch_id=None, extractor_version=None):
+                   evidence_id=None, note=None, batch_id=None, extractor_version=None, commit=True):
         """返回 (memory_id, inserted, status)。同事实重复写入幂等；撤回后不复活。"""
         value = clip(value, 300)
         mid = stable_id("mem", subject, predicate, value, scope)
@@ -89,7 +89,8 @@ class MemoryStore:
         if evidence_id:
             self.link_evidence(mid, evidence_id)
         self._fts_refresh(mid)
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         return mid, inserted, cur
 
     def _fts_refresh(self, memory_id: str) -> None:
@@ -182,7 +183,8 @@ class MemoryStore:
             "SELECT status, COUNT(*) AS n FROM memory GROUP BY status")}
 
     # ---------------- 检索 ----------------
-    def search(self, query, *, status="active", scope=None, as_of=None, limit=10) -> list[dict]:
+    def search(self, query, *, status="active", scope=None, as_of=None, limit=10,
+               visible_only=False) -> list[dict]:
         """status: 'active' | 'candidate' | ... | 'any'；给 as_of 时按历史有效性查询。"""
         q = (query or "").strip()
         if not q:
@@ -205,6 +207,9 @@ class MemoryStore:
             conds.append("(m.scope = ? OR m.scope = 'global')")
             params.append(scope)
 
+        if visible_only:
+            from .chat_recall import _eligible
+            conds.append(_eligible())
         rows: list[dict] = []
         toks = self._tokenize(q)
         if toks:

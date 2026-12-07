@@ -15,6 +15,24 @@ class EmailHit:
 
 
 @dataclass
+class RecentEmailScan:
+    """Counters apply to entries inspected while filling the requested mail limit."""
+
+    hits: list[EmailHit]
+    skipped_non_mail: int = 0
+    errors: int = 0
+    truncated: bool = False
+
+
+class FolderIdentityChanged(ValueError):
+    """The resolved Outlook folder no longer matches the expected identity."""
+
+
+class NotMailItem(ValueError):
+    """A resolved entry is not an Outlook MailItem."""
+
+
+@dataclass
 class EmailFull:
     entry_id: str
     subject: str = ""
@@ -23,6 +41,8 @@ class EmailFull:
     received: str = ""
     body: str = ""
     folder: str = ""
+    directory_sender: str = ""
+    body_truncated: bool = True
 
 
 OUTLOOK_HINT = (

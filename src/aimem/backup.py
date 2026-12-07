@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import time
@@ -44,6 +45,25 @@ def journaler(cfg):
         except Exception:
             pass
     return _journal
+
+
+def record_decision_revocation(cfg, evidence_id: str) -> None:
+    """Durably record intent before acknowledging the SQLite correction."""
+    _record_evidence_revocation(cfg, "decision_retract", evidence_id)
+
+
+def record_preference_revocation(cfg, evidence_id: str) -> None:
+    """Durable intent for a verified local preference correction."""
+    _record_evidence_revocation(cfg, "preference_retract", evidence_id)
+
+
+def _record_evidence_revocation(cfg, kind, evidence_id):
+    cfg.home.mkdir(parents=True, exist_ok=True)
+    record = {"ts": now_iso(), "type": kind, "evidence_id": evidence_id}
+    with journal_path(cfg.home).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def _safe(s) -> str:
@@ -145,7 +165,27 @@ def restore(cfg, backup_path, *, replay: bool = True) -> dict:
         conn = connect(db)
         init_db(conn)
         store = MemoryStore(conn)          # 重放时不二次记日志
+        from . import decisions
+        decisions.init(conn)
         for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("type") == "decision_retract":
+                # Idempotent and independent of filenames, timestamps and event existence.
+                eid = ev.get("evidence_id")
+                if isinstance(eid, str) and eid.strip():
+                    with conn:
+                        revoked = decisions.retract_evidence(conn, eid)
+                    replayed += int(revoked["tombstoned"])
+                continue
+            if ev.get("type") == "preference_retract":
+                from . import dreaming
+                eid = ev.get("evidence_id")
+                if isinstance(eid, str) and eid.strip():
+                    with conn:
+                        dreaming.init(conn)
+                        replayed += int(dreaming.revoke(conn, eid))
+                continue
             # 严格早于快照才跳过；同秒事件宁可重放（撤回幂等，无副作用）
             if cutoff and str(ev.get("ts", "")).replace("-", "").replace(":", "")[:15] < cutoff:
                 continue
@@ -171,7 +211,7 @@ def restore(cfg, backup_path, *, replay: bool = True) -> dict:
     from . import graph as _graph
     conn = connect(db)
     init_db(conn)
-    stats = _graph.rebuild(conn)
+    stats = _graph.rebuild(conn, business_relations=cfg.graph_business_relations)
     conn.close()
     return {"restored_from": str(src), "pre_restore_backup": pre,
             "events_replayed": replayed, "events_skipped": skipped,

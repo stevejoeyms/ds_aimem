@@ -17,12 +17,29 @@ import queue
 import threading
 import time
 from concurrent.futures import Future
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from ..util import clip
-from .backend import EmailBackend, EmailFull, EmailHit, OUTLOOK_HINT
+from .backend import (EmailBackend, EmailFull, EmailHit, FolderIdentityChanged, NotMailItem,
+                      OUTLOOK_HINT,
+                      RecentEmailScan)
 
 _RETRYABLE = (0x8001010A, 0x80010105, 0x8001010B)   # busy / rejected call 等
+_OL_MAIL = 43  # OlObjectClass.olMail: not MeetingItem, ReportItem, etc.
+_RECEIVED_PROP = 'http://schemas.microsoft.com/mapi/proptag/0x0E060040'
+
+
+def _received_utc(item):
+    # PropertyAccessor returns this PT_SYSTIME property as UTC. COM VT_DATE
+    # carries no timezone; pywin32 can label the local ReceivedTime as UTC.
+    value = item.PropertyAccessor.GetProperty(_RECEIVED_PROP)
+    if not isinstance(value, datetime):
+        raise ValueError("Outlook mail is missing its MAPI received timestamp")
+    return value.replace(tzinfo=timezone.utc)
+
+
+def _retryable(exc):
+    return _hresult(exc) & 0xffffffff in _RETRYABLE
 
 
 class _StaRunner:
@@ -98,7 +115,7 @@ class OutlookCOMBackend(EmailBackend):
             try:
                 return fn()
             except Exception as e:
-                if _hresult(e) not in _RETRYABLE or attempt == 3:
+                if not _retryable(e) or attempt == 3:
                     raise
                 time.sleep(delay)
                 delay *= 2
@@ -106,11 +123,17 @@ class OutlookCOMBackend(EmailBackend):
     def _folder(self, ns, name):
         name = (name or "Inbox").strip()
         if "/" in name:
-            acc, sub = [x.strip() for x in name.split("/", 1)]
-            base = next((f for f in ns.Folders if f.Name == acc), None)
-            if base is None:
-                raise ValueError("账户不存在: %s（可用 folders() 查看账户列表）" % acc)
-            folder = next((f for f in base.Folders if f.Name == sub), None)
+            parts = [x.strip() for x in name.split("/")]
+            if any(not x for x in parts):
+                raise ValueError("Outlook folder path contains an empty component")
+            folder = None
+            folders = ns.Folders
+            for part in parts:
+                matches = [f for f in folders if f.Name == part]
+                if len(matches) != 1:
+                    raise ValueError("Outlook folder path is missing or ambiguous")
+                folder = matches[0]
+                folders = folder.Folders
         else:
             folder = None
             for acc in ns.Folders:
@@ -128,6 +151,37 @@ class OutlookCOMBackend(EmailBackend):
             return [f.Name for f in ns.Folders]
         return self._runner.submit(
             lambda: self._retry(work)).result(timeout=90)
+
+    def folder_children(self, parent=None, *, limit=200):
+        """List one level of folder paths (or account names), never items."""
+        from .scope import exact_folder_path
+        if parent is not None and not exact_folder_path(parent):
+            # A single validated account name is also a browseable parent.
+            if not isinstance(parent, str) or '/' in parent or not exact_folder_path(parent + '/folder'):
+                raise ValueError("Invalid Outlook parent path")
+        if not 1 <= limit <= 1000:
+            raise ValueError("Invalid folder listing limit")
+
+        def work():
+            ns = self._connect()
+            if parent is None:
+                collection = ns.Folders
+            elif '/' not in parent:
+                matches = [f for f in ns.Folders if f.Name == parent]
+                if len(matches) != 1:
+                    raise ValueError("Outlook account is missing or ambiguous")
+                collection = matches[0].Folders
+            else:
+                collection = self._folder(ns, parent).Folders
+            paths = []
+            for index, item in enumerate(collection):
+                if index >= limit:
+                    return {"paths": sorted(paths), "truncated": True}
+                name = str(item.Name)
+                if '/' not in name and exact_folder_path((parent + '/' + name) if parent else (name + '/folder')):
+                    paths.append(parent + '/' + name if parent else name)
+            return {"paths": sorted(paths), "truncated": False}
+        return self._runner.submit(lambda: self._retry(work)).result(timeout=90)
 
     def search(self, query, folder="Inbox", days=30, limit=10) -> list:
         def work():
@@ -147,6 +201,8 @@ class OutlookCOMBackend(EmailBackend):
                 if len(hits) >= max(1, min(int(limit), 50)):
                     break
                 try:
+                    if item.Class != _OL_MAIL:
+                        continue
                     subj = str(item.Subject or "")
                     body = str(item.Body or "")
                 except Exception:
@@ -163,10 +219,16 @@ class OutlookCOMBackend(EmailBackend):
             lambda: self._retry(work)).result(timeout=180)
 
     def recent(self, folder="Inbox", days=3, limit=50) -> list:
-        """增量收件：按时间窗列最近邮件（不做关键词过滤），供定时 sync 用。"""
+        """List recent mail hits (compatibility API)."""
+        return self.recent_with_report(folder=folder, days=days, limit=limit).hits
+
+    def recent_with_report(self, folder="Inbox", days=3, limit=50, *, strict_window=False, expected_identity=None) -> RecentEmailScan:
+        """Enumerate MailItems; count inspected non-mail and failed classifications separately."""
         def work():
             ns = self._connect()
             f = self._folder(ns, folder)
+            if expected_identity is not None and (str(f.StoreID), str(f.EntryID)) != expected_identity:
+                raise FolderIdentityChanged("Outlook folder identity changed")
             since = (datetime.now() - timedelta(days=max(1, int(days)))
                      ).strftime("%m/%d/%Y %H:%M")
             items = f.Items
@@ -174,34 +236,132 @@ class OutlookCOMBackend(EmailBackend):
             try:
                 items = items.Restrict("[ReceivedTime] >= '%s'" % since)
             except Exception:
-                pass
-            hits: list = []
+                if strict_window:
+                    raise
+            scan = RecentEmailScan(hits=[])
+            bound = max(1, min(int(limit), 100))
             for item in items:
-                if len(hits) >= max(1, min(int(limit), 100)):
-                    break
                 try:
-                    subj = str(item.Subject or "")
-                    entry = str(item.EntryID)
-                except Exception:
+                    if item.Class != _OL_MAIL:
+                        scan.skipped_non_mail += 1
+                        continue
+                    hit = EmailHit(entry_id=str(item.EntryID or ""),
+                                   subject=clip(str(item.Subject or ""), 200),
+                                   sender=str(item.SenderName or ""),
+                                   received=str(item.ReceivedTime or ""),
+                                   folder=str(folder))
+                    if not hit.entry_id:
+                        raise ValueError("Outlook mail EntryID is missing")
+                except Exception as exc:
+                    if _retryable(exc):
+                        raise
+                    scan.errors += 1
                     continue
-                hits.append(EmailHit(entry_id=entry, subject=clip(subj, 200),
-                                     sender=str(item.SenderName or ""),
-                                     received=str(item.ReceivedTime or ""),
-                                     excerpt="", folder=str(folder)))
-            return hits
+                scan.hits.append(hit)
+                if len(scan.hits) >= bound:
+                    break
+            return scan
         return self._runner.submit(
             lambda: self._retry(work)).result(timeout=180)
 
-    def read(self, entry_id, max_chars=8000) -> EmailFull:
+    def folder_identity(self, folder) -> tuple[str, str]:
+        """Resolve a selected path without enumerating any items."""
+        from .scope import exact_folder_path
+        if not exact_folder_path(folder):
+            raise ValueError("Exact account-qualified Outlook path required")
+
+        def work():
+            selected = self._folder(self._connect(), folder)
+            identity = (str(selected.StoreID or ""), str(selected.EntryID or ""))
+            if not all(identity):
+                raise ValueError("Outlook folder identity is incomplete")
+            return identity
+        return self._runner.submit(lambda: self._retry(work)).result(timeout=90)
+
+    def scan_window(self, folder, window, *, expected_identity, limit=100) -> RecentEmailScan:
+        """Scan an exact folder and half-open UTC window; no unfiltered fallback."""
+        from .scope import exact_folder_path
+        start, end = window.start, window.end
+        if (not exact_folder_path(folder) or not 1 <= limit <= 1000
+                or any(t.utcoffset() is None or t.second or t.microsecond for t in (start, end))
+                or not timedelta(0) < end - start <= timedelta(days=1)):
+            raise ValueError("Invalid Outlook scan window")
+        start, end = (t.astimezone(timezone.utc) for t in (start, end))
+        prop = f'"{_RECEIVED_PROP}"'
+        lo, hi = (t.strftime("%Y-%m-%d %H:%M") for t in (start, end))
+        restriction = f"@SQL={prop} >= '{lo}' AND {prop} < '{hi}'"
+
+        def work():
+            selected = self._folder(self._connect(), folder)
+            if (str(selected.StoreID), str(selected.EntryID)) != expected_identity:
+                raise FolderIdentityChanged("Outlook folder identity changed")
+            items = selected.Items.Restrict(restriction)
+            result = RecentEmailScan(hits=[])
+            for index, item in enumerate(items):
+                if index >= limit:
+                    result.truncated = True
+                    break
+                try:
+                    if item.Class != _OL_MAIL:
+                        result.skipped_non_mail += 1
+                        continue
+                    received = _received_utc(item)
+                    if not start <= received < end:
+                        raise ValueError("Outlook returned mail outside the authorized window")
+                    entry = str(item.EntryID or "")
+                    if not entry:
+                        raise ValueError("Missing Outlook mail identity")
+                    # The scan needs identifiers, not message content.
+                    result.hits.append(EmailHit(entry_id=entry, received=received.isoformat(), folder=folder))
+                except Exception as exc:
+                    if _retryable(exc):
+                        raise
+                    result.errors += 1
+            return result
+        return self._runner.submit(lambda: self._retry(work)).result(timeout=180)
+
+    def read_in_folder(self, entry_id, folder, max_chars=8000, *, expected_identity=None, window=None) -> EmailFull:
+        from .scope import exact_folder_path
+        if not exact_folder_path(folder):
+            raise ValueError("Exact account-qualified Outlook path required")
+        return self.read(entry_id, max_chars=max_chars, _folder_path=folder,
+                         _expected_identity=expected_identity, _window=window)
+
+    def read(self, entry_id, max_chars=8000, *, _folder_path=None, _expected_identity=None,
+             _window=None) -> EmailFull:
         def work():
             ns = self._connect()
-            item = ns.GetItemFromID(str(entry_id))
+            if _folder_path:
+                folder = self._folder(ns, _folder_path)
+                if _expected_identity is not None and (str(folder.StoreID), str(folder.EntryID)) != _expected_identity:
+                    raise FolderIdentityChanged("Outlook folder identity changed before reading")
+                item = ns.GetItemFromID(str(entry_id), folder.StoreID)
+                parent = item.Parent
+                if (str(parent.EntryID), str(parent.StoreID)) != (str(folder.EntryID), str(folder.StoreID)):
+                    raise ValueError("Outlook entry is outside the selected folder")
+            else:
+                item = ns.GetItemFromID(str(entry_id))
+            if item.Class != _OL_MAIL:
+                raise NotMailItem("Outlook entry is not a MailItem")
+            received = _received_utc(item) if _window is not None else item.ReceivedTime
+            if _window is not None and not _window.start <= received < _window.end:
+                raise ValueError("Outlook mail is outside the authorized time window")
             body = str(item.Body or "")
+            bound = max(1, int(max_chars))
+            directory_sender = ""
+            try:
+                if item.SenderEmailType == "EX":
+                    exchange_user = item.Sender.GetExchangeUser()
+                    if exchange_user is not None:
+                        directory_sender = str(exchange_user.PrimarySmtpAddress or "")
+            except Exception:
+                pass  # display name and generic SMTP From are never authority
             return EmailFull(
                 entry_id=str(entry_id), subject=str(item.Subject or ""),
                 sender=str(item.SenderName or item.SenderEmailAddress or ""),
-                to=str(item.To or ""), received=str(item.ReceivedTime or ""),
-                body=body[:max(1, int(max_chars))], folder="")
+                to=str(item.To or ""), received=str(received or ""),
+                body=body[:bound], folder="",
+                directory_sender=directory_sender, body_truncated=len(body) > bound)
         return self._runner.submit(
             lambda: self._retry(work)).result(timeout=180)
 

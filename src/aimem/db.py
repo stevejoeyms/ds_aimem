@@ -9,7 +9,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 DDL = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -150,6 +150,23 @@ CREATE TABLE IF NOT EXISTS memory_embedding (
   dim        INTEGER,
   vec        BLOB,
   updated_at TEXT
+);
+
+-- LLM 实体/关系抽取的记账表：payload 是校验过的原始结果，图谱重建时读取。
+CREATE TABLE IF NOT EXISTS kg_extract_state (
+  content_hash TEXT PRIMARY KEY,
+  source_id    TEXT,
+  model        TEXT,
+  payload      TEXT NOT NULL,
+  done_at      TEXT
+);
+
+-- 会话日志消息级游标：只处理新增消息；文件被改写则 prefix_hash 失配，整份重解析。
+CREATE TABLE IF NOT EXISTS msg_cursor (
+  path        TEXT PRIMARY KEY,
+  msgs        INTEGER NOT NULL DEFAULT 0,
+  prefix_hash TEXT,
+  updated_at  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS query_cache (

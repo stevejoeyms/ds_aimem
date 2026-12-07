@@ -36,8 +36,25 @@ def _iter_lines(path):
             import zstandard
         except ImportError:
             return None
+        # stream_reader().read() can return text even when the last frame's
+        # payload or checksum is incomplete. Validate each frame before any
+        # evidence from the file can be recorded, so the next sync retries it.
+        context = zstandard.ZstdDecompressor()
+        frame = None
+        complete = False
+        text = bytearray()
         with open(p, "rb") as fh:
-            text = zstandard.ZstdDecompressor().stream_reader(fh).read()
+            while chunk := fh.read(32 * 1024):
+                while chunk:
+                    if frame is None:
+                        frame = context.decompressobj()
+                    text.extend(frame.decompress(chunk))
+                    chunk = frame.unused_data
+                    if frame.eof:
+                        complete = True
+                        frame = None
+        if frame is not None or not complete:
+            raise ValueError("incomplete DSH zstd frame")
         return text.decode("utf-8", "replace").splitlines()
     with open(p, "r", encoding="utf-8", errors="replace") as fh:
         return fh.read().splitlines()
@@ -91,7 +108,7 @@ def parse_session_dir(sess_dir) -> Session:
             text = _blocks_text(d.get("content"))
             src = d.get("source")
             kind = src.get("kind") if isinstance(src, dict) else src
-            is_human = (str(kind or "user").lower() in ("user", "human")
+            is_human = (str(kind or "").lower() in ("user", "human")
                         and not text.strip().startswith("<"))
             sess.add(Msg(role="user", text=text, ts=ts, is_human=is_human,
                          locator=str(d.get("id") or i)))

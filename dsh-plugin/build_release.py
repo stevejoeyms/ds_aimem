@@ -1,0 +1,44 @@
+"""Build a deterministic single-file DSH npm tarball from allowlisted inputs."""
+import argparse
+import gzip
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import tarfile
+
+here = Path(__file__).resolve().parent
+repo = here.parent
+assets = here / 'build-assets'
+manifest = json.loads((here / 'package.json').read_bytes())
+version = re.search(r'__version__ = "([^"]+)"', (repo / 'src/aimem/__init__.py').read_text(encoding="utf-8"))[1]
+assert version == manifest['version']
+files = {p: here / p for p in ('package.json', 'index.js', 'client.cjs', 'plugin_runtime.py', 'sync_receipt.py', 'embedding_runtime.py', 'cordis.patch.yml', 'icon.svg', 'README.md')}
+files['LICENSE'] = repo / 'LICENSE'
+for target, source in {'locale': here/'locale', 'src/aimem': repo/'src/aimem', 'vendor': assets/'site-packages', 'embed/bin': assets/'local-embed/bin', 'embed': assets/'local-embed/models', 'licenses': assets/'licenses'}.items():
+    assert source.is_dir(), source
+    for p in source.rglob('*'):
+        relative = p.relative_to(source)
+        if not p.is_file() or p.suffix in ('.pyc', '.pyo', '.sqlite', '.db') or '__pycache__' in relative.parts:
+            continue
+        if target == 'src/aimem' and (relative.parts[0] == 'tests' or p.suffix != '.py'):
+            continue
+        if target == 'vendor' and relative.parts[0].lower() in {'scripts', 'bin', 'share'}:
+            continue
+        files[f'{target}/{relative.as_posix()}'] = p
+files['licenses/python-lock.txt'] = assets/'requirements-win-amd64-py312.lock'
+for required in ('vendor/mcp/__init__.py', 'embed/bin/llama-server.exe', 'embed/bge-small-zh-v1.5-q8_0.gguf', 'licenses/PROVENANCE.md'):
+    assert required in files, required
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--out-dir', type=Path, default=repo / 'dist')
+out = parser.parse_args().out_dir.resolve() / f'aimem-memory-{version}-win-x64.tgz'
+out.parent.mkdir(exist_ok=True)
+with out.open('wb') as raw, gzip.GzipFile(filename='', fileobj=raw, mode='wb', mtime=0, compresslevel=6) as gz, tarfile.open(fileobj=gz, mode='w') as tar:
+    for relative, path in sorted(files.items()):
+        data = path.read_bytes()
+        info = tarfile.TarInfo('package/' + relative)
+        info.mode = 0o644
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+print(out, out.stat().st_size, len(files), hashlib.sha256(out.read_bytes()).hexdigest())

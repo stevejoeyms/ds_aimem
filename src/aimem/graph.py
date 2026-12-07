@@ -17,7 +17,9 @@ PRED_KIND = {"偏好": "preference", "决策": "decision", "身份": "identity",
 
 KIND_COLOR = {"person": "#cfe8ff", "preference": "#d5f0d5", "decision": "#ffe3b3",
               "identity": "#f0d5ff", "fact": "#e8e8e8", "event": "#ffd5d5",
-              "project": "#d5e8f0", "tool": "#f5e8c8", "other": "#eeeeee"}
+              "project": "#d5e8f0", "tool": "#f5e8c8", "other": "#eeeeee",
+              "system": "#e0d5f5", "table": "#d5ecec", "field": "#eae4cf",
+              "document": "#f0e2d5"}
 
 
 def _node(conn, kind, name, attrs=None, updated_at=None):
@@ -43,8 +45,9 @@ def _edge(conn, src, dst, rel, *, valid_from=None, valid_to=None, status="active
          updated_at or now_iso()))
 
 
-def rebuild(conn: sqlite3.Connection) -> dict:
-    """原子替换派生表；台账事实、原文陈述、工具统计是三类不同的边。"""
+def rebuild(conn: sqlite3.Connection, *, business_relations: bool = True, relations=None,
+            kg_relations=None) -> dict:
+    """原子替换派生表；台账事实、原文陈述、工具统计、LLM 实体关系是四类不同的边。"""
     from .entity import canonical_map
     from .relations import iter_evidence_relations
     with conn:
@@ -70,7 +73,17 @@ def rebuild(conn: sqlite3.Connection) -> dict:
         for t in conn.execute("SELECT DISTINCT tool FROM tool_use_stat ORDER BY tool"):
             tid = _entity_node(conn, "tool", t["tool"], now)
             _edge(conn, "user", tid, "使用", updated_at=now)
-        for r in iter_evidence_relations(conn):
+        if relations is None:
+            relations = iter_evidence_relations(conn, business_relations=business_relations)
+        for r in relations:
+            sid = _entity_node(conn, r["src_kind"], r["src"], now)
+            tid = _entity_node(conn, r["dst_kind"], r["dst"], now)
+            _edge(conn, sid, tid, r["rel"], evidence_id=r["evidence_id"], updated_at=now)
+        # LLM 实体/关系：只认还挂在现存证据上的边；没证据的抽取结果不图上呈现。
+        if kg_relations is None:
+            from .kg_extract import iter_edges
+            kg_relations = iter_edges(conn)
+        for r in kg_relations:
             sid = _entity_node(conn, r["src_kind"], r["src"], now)
             tid = _entity_node(conn, r["dst_kind"], r["dst"], now)
             _edge(conn, sid, tid, r["rel"], evidence_id=r["evidence_id"], updated_at=now)
@@ -90,7 +103,7 @@ def _entity_node(conn, kind, name, now):
 
 
 def query(conn: sqlite3.Connection, *, node=None, rel=None, depth=1, limit=80,
-          evidence_only=False, include_user=False, history=False) -> dict:
+          evidence_only=False, include_user=False, history=False, exclude_outlook=False) -> dict:
     """限宽 BFS（可双向走，但输出保留真实有向边）。返回实际遍历的边及证据。"""
     from .entity import typed_name
     limit = max(1, min(int(limit), 200))
@@ -103,6 +116,11 @@ def query(conn: sqlite3.Connection, *, node=None, rel=None, depth=1, limit=80,
                     n["node_id"] == stable_id("entity", n["kind"], entity_key(n["name"]))
                     and typed_name(conn, n["kind"], node)[1] == entity_key(n["name"])):
                 seed.add(n["node_id"])
+        if not seed and node and "." not in node:
+            # A bare column can seed multiple tables; never merge those identities.
+            seed.update(n["node_id"] for n in conn.execute(
+                "SELECT node_id,name FROM graph_node WHERE kind='sql_column'")
+                if entity_key(n["name"].rsplit(".", 1)[-1]) == entity_key(node))
         if not seed:
             return {"nodes": [], "edges": []}
     base = """ FROM graph_edge g LEFT JOIN memory m ON m.memory_id=g.memory_id
@@ -110,6 +128,11 @@ def query(conn: sqlite3.Connection, *, node=None, rel=None, depth=1, limit=80,
     base += ",'superseded'" if history else ""
     base += (")) AND (COALESCE(g.evidence_id,'')='' OR EXISTS "
              "(SELECT 1 FROM evidence ev WHERE ev.evidence_id=g.evidence_id))")
+    if exclude_outlook:
+        from .retrieval import no_outlook_memory_sql, no_outlook_sql
+        base += (" AND (COALESCE(g.memory_id,'')='' OR (" + no_outlook_memory_sql() + "))"
+                 " AND NOT EXISTS (SELECT 1 FROM evidence xe WHERE xe.evidence_id=g.evidence_id"
+                 " AND NOT (" + no_outlook_sql("xe.source_type") + "))")
     params = []
     if evidence_only or (node and depth > 1):
         base += (" AND (COALESCE(g.evidence_id,'')<>'' OR EXISTS "
@@ -153,6 +176,11 @@ def query(conn: sqlite3.Connection, *, node=None, rel=None, depth=1, limit=80,
         frontier = new if include_user else new - {"user"}
         if len(edges) >= limit:
             break
+    if exclude_outlook:
+        # An Outlook-only isolated seed must not reveal its node name/attrs.
+        visible = {e[key] for e in edges.values() for key in ("src", "dst")}
+        hops = {nid: distance for nid, distance in hops.items() if nid in visible}
+        seed &= visible
     if not hops:
         return {"nodes": [], "edges": []}
     marks = ",".join("?" for _ in hops)
@@ -205,10 +233,11 @@ def _to_gv(nodes: list, edges: list) -> str:
 
 
 KIND_ORDER = ["person", "identity", "preference", "decision", "fact", "event",
-              "project", "tool", "other"]
+              "project", "system", "document", "table", "field", "tool", "other"]
 KIND_LABEL = {"person": "人", "identity": "身份", "preference": "偏好",
               "decision": "决策", "fact": "事实", "event": "事件",
-              "project": "项目", "tool": "工具", "other": "其他"}
+              "project": "项目", "system": "系统", "document": "文档",
+              "table": "表", "field": "字段", "tool": "工具", "other": "其他"}
 LLM_STROKE = "#e65100"
 
 

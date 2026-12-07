@@ -95,6 +95,7 @@ class LLMExtractTest(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         cfg = make_cfg(tmp)
         cfg.llm["enabled"] = True
+        cfg.llm["allowed_sources"] = ["claude_code"]
         cfg.llm["provider"] = "test-prov"
         text = ("我在凤凰项目组负责记忆系统，我喜欢用 SQLite 存数据。"
                 "平时主要写 Python，偶尔用 PowerShell。团队约定每周五同步进度。")
@@ -126,7 +127,7 @@ class LLMExtractTest(unittest.TestCase):
             self.assertEqual(n, 1)   # 幻觉引句、非法谓词都被拒
             row = conn.execute(
                 "SELECT * FROM memory WHERE source_type LIKE 'llm:%'").fetchone()
-            self.assertEqual(row["status"], "active")   # 0.9 >= 0.75 阈值
+            self.assertEqual(row["status"], "candidate")  # 模型自评分不授予资格
             self.assertEqual(row["batch_id"], "b1")
             self.assertEqual(row["extractor_version"], "fake-model")
             # content_hash 防重：第二次不再调用
@@ -147,6 +148,7 @@ class LLMPoolTest(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         cfg = make_cfg(tmp)
         cfg.llm["enabled"] = True
+        cfg.llm["allowed_sources"] = ["claude_code"]
         cfg.llm["provider"] = "test-prov"
         cfg.sources = {"claude_code": str(FIX / "claude_code")}
         calls = {"n": 0}

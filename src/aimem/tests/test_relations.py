@@ -84,6 +84,48 @@ class EvidenceRelationsTest(unittest.TestCase):
             self.archive(text)
         self.assertEqual(list(iter_evidence_relations(self.conn)), [])
 
+    def test_prd_paths_keep_exact_version_and_request_semantics(self):
+        from aimem import graph
+        self.conn.row_factory = sqlite3.Row
+        request = (r"基于这个prd标准： C:\fixtures\智能体PRD模板_v0.9.md "
+                   "去帮我draft一份关键信息提取模型PRD吧。")
+        eid = self.archive(request)
+        other = self.archive(request.replace("v0.9", "v1.5.1_DRAFT").replace("关键信息提取", "知识推荐"))
+        for text in ("转述：“" + request + "”", "如果要写，" + request,
+                     "知识推荐 PRD 已采用最新版模板。", request + "其实没有。"):
+            self.archive(text)
+        self.archive(request, speaker="assistant")
+        self.assertEqual(graph.rebuild(self.conn, business_relations=False)["relation_edges"], 0)
+        self.assertEqual(graph.rebuild(self.conn)["relation_edges"], 4)
+        result = graph.query(self.conn, node="智能体 PRD 模板", depth=2, evidence_only=True)
+        names = {n["node_id"]: n["name"] for n in result["nodes"]}
+        bindings = {(names[e["src"]], names[e["dst"]], e["evidence_id"]) for e in result["edges"]
+                    if e["rel"] == "requested_template"}
+        self.assertEqual(bindings, {("关键信息提取模型 PRD", "智能体 PRD 模板 v0.9", eid),
+                                    ("知识推荐模型 PRD", "智能体 PRD 模板 v1.5.1 DRAFT", other)})
+        self.assertEqual(len(result["paths"]), 2)
+        self.assertEqual(graph.rebuild(self.conn, business_relations=False)["relation_edges"], 0)
+
+    def test_sql_field_lookup_uses_qualified_identity_and_request_evidence(self):
+        from aimem import graph
+        self.conn.row_factory = sqlite3.Row
+        request = ("帮我写一个spark SQL脚本，看某个字段是否包含如下关键词：warehouse.sample "
+                   "day >= '20261001' andsource = 'cbw' 字段是这两个 remark resolution "
+                   "任一匹配上就行，然后各随机抽100条。 一年 一月")
+        first = self.archive(request)
+        second = self.archive(request.replace("warehouse.sample", "warehouse.other"))
+        self.archive("假设：" + request)
+        self.archive(request, speaker="assistant")
+        self.archive(request.replace("remark resolution", "remark remark"))
+        self.assertEqual(graph.rebuild(self.conn)["relation_edges"], 6)
+        result = graph.query(self.conn, node="remark", depth=2, evidence_only=True)
+        self.assertEqual(len(result["seed_ids"]), 2)
+        self.assertEqual(len(result["edges"]), 6)
+        self.assertEqual({e["evidence_id"] for e in result["edges"]}, {first, second})
+        exact = graph.query(self.conn, node="warehouse.sample.remark", depth=2, evidence_only=True)
+        self.assertEqual({e["evidence_id"] for e in exact["edges"]}, {first})
+        self.assertEqual(graph.rebuild(self.conn, business_relations=False)["relation_edges"], 0)
+
     def test_requires_original_chat_source_and_user_role(self):
         text = "aimem uses SQLite."
         for kwargs in ({"speaker": "assistant"}, {"source": "llm:fixture"},

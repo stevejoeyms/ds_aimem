@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from .extraction_policy import allows
 from .util import clip, content_hash, now_iso
 
 PROMPT = """你是个人记忆提取器。任务：从“用户本人在 AI 对话/笔记里说的话”中提取关于用户本人的稳定事实。
@@ -25,20 +26,13 @@ PROMPT = """你是个人记忆提取器。任务：从“用户本人在 AI 对�
 VALID_PRED = ("身份", "偏好", "决策", "事实", "事件")
 
 
-def _norm(s) -> str:
-    return "".join(str(s or "").split()).lower()
-
-
 def eligible(cfg, text, source) -> str:
     """门控 + 截断；返回待提取正文（不合格返回空串）。"""
     llm_cfg = cfg.llm or {}
-    if not llm_cfg.get("enabled", False):
+    if not allows(cfg, source):
         return ""
     ex = llm_cfg.get("extract") or {}
     if not ex.get("enabled", True):
-        return ""
-    excludes = set(ex.get("exclude_sources") or []) | {"email_outlook", "generic_xlsx"}
-    if source in excludes:
         return ""
     body = clip(text, int(llm_cfg.get("max_batch_chars") or 6000))
     if len(body.strip()) < 40:
@@ -53,16 +47,21 @@ def state_hash(cfg, body: str) -> str:
     return content_hash(tag + "\n" + body)
 
 
-def call(cfg, body: str):
-    """HTTP 调用（并发段）。返回 (model_tag, raw_output)；失败抛 LLMError。"""
+def call(cfg, body: str, *, provider: str = None, model: str = None):
+    """HTTP 调用（并发段）。返回 (model_tag, raw_output)；失败抛 LLMError。
+
+    provider/model 是单次调用的显式覆盖（"这次换别的模型"），不写回配置。
+    """
     from . import llm
     llm_cfg = cfg.llm or {}
-    model_tag = llm.resolve(llm_cfg)["model"]
+    # 只有真的覆盖时才带 kwargs：不带覆盖的调用保持老签名（桩/旧后端可替换）。
+    opts = {"provider": provider, "model": model} if (provider or model) else {}
     out = llm.chat(llm_cfg, [
         {"role": "system", "content": PROMPT},
         {"role": "user", "content": body},
     ], max_tokens=int(llm_cfg.get("max_tokens") or 2000),
-       timeout_s=int(llm_cfg.get("timeout_s") or 90))
+       timeout_s=int(llm_cfg.get("timeout_s") or 90), **opts)
+    model_tag = llm.resolve(llm_cfg, **opts)["model"]
     return model_tag, out
 
 
@@ -70,8 +69,6 @@ def ingest(cfg, store, *, body, raw_out, model_tag, h, key, project, scope,
            batch_id=None) -> int:
     """解析 + 锚定校验 + 入库 + 记账（串行段，调用方持锁）。返回入库条数。"""
     from . import llm
-    llm_cfg = cfg.llm or {}
-    ex = llm_cfg.get("extract") or {}
     conn = store.conn
 
     data = llm.parse_json_block(raw_out)
@@ -80,8 +77,6 @@ def ingest(cfg, store, *, body, raw_out, model_tag, h, key, project, scope,
     items = [x for x in (data or []) if isinstance(x, dict)][:8]
 
     accepted = 0
-    threshold = float(ex.get("auto_threshold", 0.75))
-    norm_body = _norm(body)
     for it in items:
         pred = str(it.get("predicate") or "").strip()
         if pred not in VALID_PRED:
@@ -94,7 +89,7 @@ def ingest(cfg, store, *, body, raw_out, model_tag, h, key, project, scope,
             continue
         if not value or len(value) > 200 or not (0.0 <= conf <= 1.0):
             continue
-        if not quote or _norm(quote) not in norm_body:   # 证据锚定：防幻觉
+        if not quote or quote not in body:
             continue
         excerpt = clip(quote, 400)
         eid = store.add_evidence(
@@ -104,7 +99,7 @@ def ingest(cfg, store, *, body, raw_out, model_tag, h, key, project, scope,
         store.add_memory(
             subject="user", predicate=pred, value=value,
             scope=scope or "global", project=project,
-            status="active" if conf >= threshold else "candidate",
+            status="candidate",
             confidence=min(conf, 0.95), source_type="llm:" + model_tag,
             source_id=key, evidence_id=eid, note="llm-extract",
             batch_id=batch_id, extractor_version=model_tag)

@@ -186,7 +186,7 @@ def build(cfg, conn) -> dict:
     return {**result, "dim": dim}
 
 
-def vector_search(cfg, conn, query: str, top_k: int = 20, *, scope=None) -> list:
+def vector_search(cfg, conn, query: str, top_k: int = 20, *, scope=None, visible_only=False, dsh_only=False) -> list:
     ep = _ep(cfg)
     if not ep or not (query or "").strip():
         return []
@@ -202,6 +202,9 @@ def vector_search(cfg, conn, query: str, top_k: int = 20, *, scope=None) -> list
     if ep.get("dim"):
         sql += " AND e.dim=?"
         params.append(ep["dim"])
+    if visible_only or dsh_only:
+        from .chat_recall import _eligible
+        sql += " AND " + _eligible(dsh_only=dsh_only)
     rows = conn.execute(sql, params).fetchall()
     if not rows:
         return []
