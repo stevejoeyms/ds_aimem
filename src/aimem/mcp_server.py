@@ -154,19 +154,25 @@ class Api:
 
     # ---------------- 原始证据检索（只读） ----------------
     def evidence_search(self, query, source_type=None, limit=10, *, source_id=None,
-                        historical_intent=True) -> dict:
+                        historical_intent=True, semantic=None,
+                        max_per_source: int | None = None) -> dict:
         if is_outlook(source_type):
             return {"query": query, "results": [], "abstained": True,
                     "reason": "email_requires_separate_recall"}
         return {"query": query, **recall_evidence(self.conn, query, source_type=source_type,
                                                   source_id=source_id, limit=limit,
-                                                  historical_intent=historical_intent)}
+                                                  historical_intent=historical_intent,
+                                                  semantic=semantic,
+                                                  max_per_source=max_per_source)}
 
-    def email_evidence_recall(self, query, source_id=None, limit=10) -> dict:
+    def email_evidence_recall(self, query, source_id=None, limit=10, *,
+                              semantic=None, max_per_source: int | None = None) -> dict:
         # Registration is a host capability decision, not a model-supplied flag.
         return {"query": query, **recall_evidence(self.conn, query, source_type="email_outlook",
                                                   source_id=source_id, limit=limit,
-                                                  historical_intent=True)}
+                                                  historical_intent=True,
+                                                  semantic=semantic,
+                                                  max_per_source=max_per_source)}
 
     # ---------------- 状态 ----------------
     def status(self) -> dict:
@@ -207,15 +213,32 @@ class Api:
         return out
 
 
+def read_only_tool_kwargs(mcp) -> dict:
+    """Return MCP tool kwargs setting readOnlyHint=True when supported by FastMCP."""
+    import inspect
+    try:
+        sig = inspect.signature(mcp.tool)
+        if "annotations" not in sig.parameters:
+            return {}
+        from mcp.types import ToolAnnotations
+        return {"annotations": ToolAnnotations(readOnlyHint=True)}
+    except Exception:
+        return {}
+
+
 def build_server(api: Api, *, register_email_ingest: bool = False,
                  register_live_email: bool = False, register_email_recall: bool = False,
-                 register_memory_tools: bool = True, instructions: str | None = None):
+                 register_memory_tools: bool = True,
+                 register_memory_graph: bool | None = None,
+                 instructions: str | None = None):
     from mcp.server.fastmcp import FastMCP
 
     mcp = FastMCP("aimem", instructions=instructions)
+    ro = read_only_tool_kwargs(mcp)
+    show_graph = register_memory_tools if register_memory_graph is None else register_memory_graph
 
     if register_memory_tools:
-        @mcp.tool()
+        @mcp.tool(**ro)
         def memory_search(query: str, scope: str = "", as_of: str = "",
                           limit: int = 8) -> dict:
             """搜索个人记忆（只读，默认只返回已生效 active）。scope 传项目名可过滤；
@@ -226,7 +249,7 @@ def build_server(api: Api, *, register_email_ingest: bool = False,
             except Exception as e:
                 return {"error": str(e)[:300]}
 
-        @mcp.tool()
+        @mcp.tool(**ro)
         def memory_get(memory_id: str) -> dict:
             """按 ID 取一条记忆的完整记录（含证据链）。"""
             try:
@@ -234,10 +257,11 @@ def build_server(api: Api, *, register_email_ingest: bool = False,
             except Exception as e:
                 return {"error": str(e)[:300]}
 
-        @mcp.tool()
+    if show_graph:
+        @mcp.tool(**ro)
         def memory_graph(node: str = "", rel: str = "", depth: int = 1,
                          limit: int = 50, evidence_only: bool = False) -> dict:
-            """查询派生知识图谱及逐边原文。node 可填模板、表全名或字段名；多跳不推导新事实。若无边，改用 memory_search / evidence_search。"""
+            """查询派生知识图谱及逐边原文（只读）。node 可填实体名、模板、表全名或字段名；多跳不推导新事实。若无边，改用 recall。"""
             try:
                 return api.memory_graph(node=node or None, rel=rel or None,
                                         depth=depth, limit=limit, evidence_only=evidence_only)
@@ -245,14 +269,14 @@ def build_server(api: Api, *, register_email_ingest: bool = False,
                 return {"error": str(e)[:300]}
 
     if register_live_email:
-        @mcp.tool()
+        @mcp.tool(**ro)
         def email_search(query: str, folder: str = "", days: int = 0,
                          limit: int = 10) -> dict:
             """在本地 Outlook 搜邮件（只读）。返回 entry_id 列表供 email_read/ingest 用。"""
             return api.email_search(query, folder=folder or None,
                                     days=days or None, limit=limit)
 
-        @mcp.tool()
+        @mcp.tool(**ro)
         def email_read(entry_id: str) -> dict:
             """读一封邮件全文（只读，可能触发 Outlook 访问放行提示）。"""
             return api.email_read(entry_id)
@@ -264,7 +288,7 @@ def build_server(api: Api, *, register_email_ingest: bool = False,
             return api.email_ingest(entry_ids, note=note)
 
     if register_memory_tools:
-        @mcp.tool()
+        @mcp.tool(**ro)
         def evidence_search(query: str, source_type: str = "", limit: int = 10,
                             source_id: str = "") -> dict:
             """仅明确需要查历史时使用；精确优先，不相关返回空。只查非 Outlook 证据。"""
@@ -275,7 +299,7 @@ def build_server(api: Api, *, register_email_ingest: bool = False,
                 return {"error": "evidence lookup unavailable"}
 
     if register_email_recall:
-        @mcp.tool()
+        @mcp.tool(**ro)
         def email_evidence_recall(query: str, source_id: str = "", limit: int = 10) -> dict:
             """仅本人明确要求查邮件时使用。只查已入库的 Outlook 证据，不读取邮箱。"""
             try:
@@ -283,7 +307,7 @@ def build_server(api: Api, *, register_email_ingest: bool = False,
             except Exception:
                 return {"error": "email evidence lookup unavailable"}
 
-    @mcp.tool()
+    @mcp.tool(**ro)
     def status() -> dict:
         """台账状态：各状态计数、待审数、最近一次同步、分词器与 SDK 版本。"""
         try:

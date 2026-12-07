@@ -77,8 +77,29 @@ def _visibility(conn, source_type, source_id):
     return sql, params
 
 
+def dedupe_rows_by_source(rows, limit: int, max_per_source: int = 1):
+    """Collapse multiple hits from the same source_id/thread so Top-K stays diverse."""
+    lim = max(0, int(limit or 0))
+    if not lim or not rows or not max_per_source or max_per_source < 1:
+        return list(rows)[:lim] if lim else []
+    counts = {}
+    primary, overflow = [], []
+    for row in rows:
+        key = row.get("source_id") or row.get("thread_id") or row.get("evidence_id") or row.get("memory_id")
+        seen = counts.get(key, 0)
+        if seen < max_per_source:
+            counts[key] = seen + 1
+            primary.append(row)
+        else:
+            overflow.append(row)
+    if len(primary) >= lim:
+        return primary[:lim]
+    return (primary + overflow)[:lim]
+
+
 def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
-                    semantic=None, diagnostics=None, session_messages_only=False):
+                    semantic=None, diagnostics=None, session_messages_only=False,
+                    max_per_source: int | None = None):
     """Return literal phrase, then all-term, then optional high-score vector hits.
 
     semantic(query, source_type=..., source_id=..., limit=...) returns iterable
@@ -91,6 +112,7 @@ def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
     lim = max(0, min(int(limit), MAX_HITS))
     if not lim:
         return []
+    fetch_lim = min(MAX_HITS, lim * 4) if max_per_source is not None else lim
     conn.create_function("aimem_literal", 2, _literal, deterministic=True)
     conn.create_function("aimem_all_terms", 2, _all_terms, deterministic=True)
     filters, args = _visibility(conn, source_type, source_id)
@@ -99,9 +121,9 @@ def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
     sort = " ORDER BY e.kind='email_subject' DESC, COALESCE(NULLIF(e.ts,''),e.created_at) DESC, e.evidence_id"
     rows = [dict(r, match="exact", untrusted_source=True) for r in conn.execute(
         "SELECT e.* FROM evidence e WHERE aimem_literal(e.excerpt,?)" + filters + sort + " LIMIT ?",
-        [q, *args, lim])]
+        [q, *args, fetch_lim])]
     seen = {r["evidence_id"] for r in rows}
-    if len(rows) < lim and len(_TERM.findall(q)) > 1:
+    if len(rows) < fetch_lim and len(_TERM.findall(q)) > 1:
         # FTS narrows and ranks candidates, but a raw all-term check rejects
         # fragmented abbreviations, stale FTS rows, and tokenization collisions.
         tokens = list(dict.fromkeys(t for t in tokenize(q).split() if _TERM.search(t)))[:20]
@@ -112,7 +134,7 @@ def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
                     "SELECT e.*, bm25(evidence_fts) AS rank FROM evidence_fts "
                     "JOIN evidence e USING(evidence_id) WHERE evidence_fts MATCH ? "
                     "AND NOT aimem_literal(e.excerpt,?) AND aimem_all_terms(e.excerpt,?)" + filters +
-                    " ORDER BY rank, e.evidence_id LIMIT ?", [match, q, q, *args, lim - len(rows)])
+                    " ORDER BY rank, e.evidence_id LIMIT ?", [match, q, q, *args, fetch_lim - len(rows)])
                 for r in more:
                     if r["evidence_id"] not in seen:
                         rows.append(dict(r, match="lexical", untrusted_source=True))
@@ -122,7 +144,7 @@ def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
                     raise
                 if diagnostics is not None:
                     diagnostics["fts_degraded"] = True
-    if len(rows) < lim and semantic is not None:
+    if len(rows) < fetch_lim and semantic is not None:
         scores = {}
         try:
             for eid, score in islice(semantic(q, source_type=source_type, source_id=source_id,
@@ -146,8 +168,10 @@ def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
                 r = eligible[eid]
                 if all(_literal(r["excerpt"], a) for a in anchors):
                     rows.append(dict(r, match="semantic", score=scores[eid], untrusted_source=True))
-                    if len(rows) == lim:
+                    if len(rows) == fetch_lim:
                         break
+    if max_per_source is not None:
+        return dedupe_rows_by_source(rows, lim, max_per_source=max_per_source)
     return rows
 
 

@@ -615,7 +615,9 @@ def digest(cfg: Config = None) -> dict:
     now = now_iso()
     cur = conn.execute(
         "UPDATE memory SET status='active', valid_from=COALESCE(valid_from, ?),"
-        " updated_at=? WHERE status='candidate' AND source_type NOT LIKE 'llm:%'", (now, now))
+        " updated_at=? WHERE status='candidate'"
+        " AND (source_type NOT LIKE 'llm:%' OR COALESCE(confidence, 0) >= 0.9)",
+        (now, now))
     promoted = cur.rowcount
     conn.commit()
 

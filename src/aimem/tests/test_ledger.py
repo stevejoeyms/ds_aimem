@@ -88,6 +88,22 @@ class LedgerTest(unittest.TestCase):
         self.assertEqual(got["status"], "superseded")
         self.assertEqual(got["superseded_by"], new)
 
+    def test_journal_failure_fails_closed(self):
+        from aimem.db import connect, init_db
+        from aimem.ledger import MemoryStore
+
+        conn = connect(":memory:")
+        init_db(conn)
+
+        def broken_journal(event_type, memory_id, note=None, **extra):
+            raise OSError("disk full")
+
+        s = MemoryStore(conn, journal=broken_journal)
+        mid, _, _ = s.add_memory(predicate="偏好", value="中文回复",
+                                 source_type="manual", status="active")
+        with self.assertRaises(OSError):
+            s.retract(mid, reason="undo")
+
 
 if __name__ == "__main__":
     unittest.main()

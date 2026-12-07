@@ -14,8 +14,10 @@ def local_embedding(root, cfg):
     model = root / "embed" / LOCAL_BGE_MODEL
     exe = root / "embed" / "bin" / "llama-server.exe"
     child = None
+    prev_base_url = cfg.embedding.get("base_url")
+    prev_enabled = cfg.embedding.get("enabled")
     try:
-        if model.is_file() and exe.is_file():
+        if not prev_base_url and model.is_file() and exe.is_file():
             with socket.socket() as candidate:
                 candidate.bind(("127.0.0.1", 0))
                 port = candidate.getsockname()[1]
@@ -45,6 +47,15 @@ def local_embedding(root, cfg):
     try:
         yield
     finally:
-        if child is not None and child.poll() is None:
-            child.terminate()
-            child.wait(timeout=5)
+        if child is not None:
+            if prev_base_url is None:
+                cfg.embedding.pop("base_url", None)
+            else:
+                cfg.embedding["base_url"] = prev_base_url
+            if prev_enabled is None:
+                cfg.embedding.pop("enabled", None)
+            else:
+                cfg.embedding["enabled"] = prev_enabled
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5)

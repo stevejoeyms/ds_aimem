@@ -172,11 +172,87 @@ OUTLOOK_SETUP_HINT = ("先在本机配置里选定确切的 Outlook 文件夹，
                       "configure_sources(outlook_access=true) 打开点名访问；插件不自动订阅文件夹。")
 
 
-class LocalApi(Api):
-    """Read-only local surface. Outlook is on-demand only, inside the granted folders."""
+_PASSIVE_SYNC_LOCK = None
 
-    def __init__(self):
-        cfg, _ = load_local()
+
+def _get_passive_lock():
+    global _PASSIVE_SYNC_LOCK
+    if _PASSIVE_SYNC_LOCK is None:
+        import threading
+        _PASSIVE_SYNC_LOCK = threading.Lock()
+    return _PASSIVE_SYNC_LOCK
+
+
+def maybe_start_passive_sync(cfg, *, interval_hours: float | None = None,
+                             runner=None) -> bool:
+    """Spawn a non-blocking daemon sync if last_success_at is missing or stale."""
+    import os
+    import threading
+    from datetime import datetime, timezone
+    from aimem.db import connect, init_db
+    from sync_receipt import read
+
+    if interval_hours is None:
+        raw = os.environ.get("AIMEM_PASSIVE_SYNC_INTERVAL_HOURS", "24")
+        try:
+            interval_hours = float(raw)
+        except ValueError:
+            interval_hours = 24.0
+    if interval_hours <= 0:
+        return False
+    lock = _get_passive_lock()
+    if not lock.acquire(blocking=False):
+        return False
+    try:
+        conn = connect(cfg.db_path)
+        init_db(conn)
+        try:
+            last = read(conn).get("last_success_at")
+        finally:
+            conn.close()
+        if last:
+            try:
+                ts = datetime.fromisoformat(last.replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                age_hours = (datetime.now(timezone.utc) - ts).total_seconds() / 3600.0
+                if age_hours < interval_hours:
+                    lock.release()
+                    return False
+            except ValueError:
+                pass
+    except Exception:
+        lock.release()
+        return False
+
+    fn = runner or (lambda: sync_now(include_outlook=False))
+
+    def _run():
+        try:
+            fn()
+        except Exception as exc:
+            print(f"aimem passive sync failed: {type(exc).__name__}", file=sys.stderr)
+        finally:
+            lock.release()
+
+    t = threading.Thread(target=_run, name="aimem-passive-sync", daemon=True)
+    t.start()
+    return True
+
+
+class LocalApi(Api):
+    """Local DSH surface. Outlook live access stays inside owner-configured folders."""
+
+    _KIND_TO_PRED = {
+        "preference": "偏好",
+        "decision": "决策",
+        "identity": "身份",
+        "fact": "事实",
+    }
+
+    def __init__(self, cfg=None):
+        if cfg is None:
+            cfg, _ = load_local()
         super().__init__(cfg)
 
     # ---------------- Outlook：只按名字取，且只在已授权文件夹内 ----------------
@@ -275,22 +351,186 @@ class LocalApi(Api):
                 "outlook_access": _outlook_access(self.cfg.email),
                 "outlook_folders": len(folders), "email_tools": "on_demand",
                 "bundled_bge": (ROOT / "embed" / "bge-small-zh-v1.5-q8_0.gguf").is_file(),
-                "recall_tool": "model_decided", "outlook_recall": False,
+                "recall_tool": "model_decided", "outlook_recall": True,
+                "memory_graph_tool": "evidence_only",
                 "preferences": {"enabled": bool((self.cfg.preferences or {}).get("enabled", True)),
                                 "injected": bool(snap.get("text"))},
-                "scheduling": "Harness Regular (user-managed)"}}
+                "scheduling": "Harness Regular + passive daily sync"}}
+
+    def _can_embed(self) -> bool:
+        if (self.cfg.embedding or {}).get("base_url"):
+            return True
+        return ((ROOT / "embed" / "bge-small-zh-v1.5-q8_0.gguf").is_file()
+                and (ROOT / "embed" / "bin" / "llama-server.exe").is_file())
+
+    def _semantic_evidence(self, query: str, *, source_type=None, source_id=None, limit: int = 20):
+        if not self._can_embed():
+            return []
+        from contextlib import nullcontext
+        from aimem.embed import vector_search
+        ctx = nullcontext() if (self.cfg.embedding or {}).get("base_url") else local_embedding(self.cfg)
+        with ctx:
+            hits = vector_search(self.cfg, self.conn, query, top_k=max(int(limit or 20), 20))
+        if not hits:
+            return []
+        mids = [mid for mid, _ in hits]
+        marks = ",".join("?" for _ in mids)
+        rows = self.conn.execute(
+            f"SELECT memory_id, evidence_id FROM memory_evidence WHERE memory_id IN ({marks})",
+            mids).fetchall()
+        m2e = {}
+        for r in rows:
+            m2e.setdefault(r["memory_id"], []).append(r["evidence_id"])
+        out = []
+        for mid, score in hits:
+            for eid in m2e.get(mid, ()):
+                out.append((eid, score))
+        return out
+
+    def _kg_hits(self, query: str, limit: int = 6):
+        from aimem import graph
+        from aimem.tokenizer import tokenize
+        terms = [t for t in dict.fromkeys((query or "").split() + tokenize(query or "").split()) if len(t) >= 2][:6]
+        if not terms:
+            return [], []
+        matched_nodes = []
+        for term in terms:
+            rows = self.conn.execute(
+                "SELECT name FROM graph_node WHERE name LIKE ? LIMIT 3",
+                (f"%{term}%",)).fetchall()
+            for r in rows:
+                if r["name"] not in matched_nodes:
+                    matched_nodes.append(r["name"])
+        edges, ev_scores, seen_e = [], [], set()
+        for node in matched_nodes[:3]:
+            res = graph.query(self.conn, node=node, depth=2, limit=15)
+            for edge in res.get("edges") or []:
+                edges.append(edge)
+                eid = edge.get("evidence_id")
+                if eid and eid not in seen_e:
+                    seen_e.add(eid)
+                    ev_scores.append((eid, 1.0 / (len(ev_scores) + 1)))
+        return edges[:limit], ev_scores
+
+    def remember(self, content: str, *, kind: str = "fact", key: str = "",
+                 value: str = "", scope: str = "global", predicate: str = "") -> dict:
+        import hashlib
+        from aimem import preferences
+        from aimem.util import now_iso
+
+        text = (content or "").strip()
+        if not text:
+            return {"status": "rejected", "reason": "empty_content"}
+        pred = (predicate or "").strip() or self._KIND_TO_PRED.get((kind or "fact").strip().lower(), "事实")
+        val = (value or text).strip()
+        note_key = (key or "").strip() or None
+        chash = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        with self.conn:
+            ev_id = self.store.add_evidence(
+                kind="chat_remember", source_type="dsh_chat", source_id="dsh:remember",
+                ts=now_iso(), excerpt=text, content_hash=chash)
+            mid, inserted, status = self.store.add_memory(
+                predicate=pred, value=val, scope=(scope or "global").strip() or "global",
+                status="active", confidence=1.0, source_type="dsh_chat",
+                source_id="dsh:remember", evidence_id=ev_id, note=note_key, commit=False)
+            if status == "active":
+                self.store.link_evidence(mid, ev_id)
+        pref_updated = False
+        if pred == "偏好" or note_key in ("language", "verbosity", "answer_order"):
+            preferences.write(self.cfg, self.conn)
+            pref_updated = True
+        return {"status": "remembered" if status == "active" else status,
+                "memory_id": mid, "inserted": inserted, "predicate": pred,
+                "preference_snapshot_updated": pref_updated, "embedded": False}
+
+    def recall(self, query: str, scope: str = "", limit: int = 3) -> dict:
+        from contextlib import nullcontext
+        from aimem.embed import rrf_fuse, vector_search
+        from aimem.retrieval import _visibility, dedupe_rows_by_source
+
+        n = max(1, min(int(limit or 3), 5))
+        can_embed = self._can_embed()
+        embed_ctx = local_embedding(self.cfg) if (can_embed and not (self.cfg.embedding or {}).get("base_url")) else nullcontext()
+        with embed_ctx:
+            semantic_fn = self._semantic_evidence if can_embed else None
+            ev_non_mail = self.evidence_search(query, limit=n * 2, semantic=semantic_fn, max_per_source=1)
+            ev_mail = self.email_evidence_recall(query, limit=n, semantic=semantic_fn, max_per_source=1)
+            combined_ev = list(ev_non_mail.get("results") or []) + list(ev_mail.get("results") or [])
+            kg_edges, kg_ev = self._kg_hits(query, limit=n * 2)
+            if combined_ev or kg_ev:
+                by_eid = {r["evidence_id"]: r for r in combined_ev}
+                missing_kg_eids = [eid for eid, _ in kg_ev if eid not in by_eid]
+                if missing_kg_eids:
+                    marks = ",".join("?" for _ in missing_kg_eids)
+                    filters, args = _visibility(self.conn, source_type=None, source_id=None)
+                    for r in self.conn.execute(
+                        f"SELECT e.* FROM evidence e WHERE e.evidence_id IN ({marks})" + filters,
+                        [*missing_kg_eids, *args]):
+                        row = dict(r, match="graph", untrusted_source=True)
+                        by_eid[row["evidence_id"]] = row
+                        combined_ev.append(row)
+                fused_eids = rrf_fuse(
+                    [(r["evidence_id"], 0.0) for r in (ev_non_mail.get("results") or [])],
+                    [(r["evidence_id"], 0.0) for r in (ev_mail.get("results") or [])],
+                    kg_ev,
+                )
+                ordered = [by_eid[eid] for eid, _ in fused_eids if eid in by_eid]
+                seen_ord = {x["evidence_id"] for x in ordered}
+                for r in combined_ev:
+                    if r["evidence_id"] not in seen_ord:
+                        ordered.append(r)
+                        seen_ord.add(r["evidence_id"])
+                combined_ev = dedupe_rows_by_source(ordered, n, max_per_source=1)
+
+            memories = self.memory_search(query, scope=scope or None, limit=n * 2)
+            mem_rows = list(memories.get("results") or [])
+            vec_mems = []
+            if can_embed:
+                try:
+                    vec_mems = vector_search(self.cfg, self.conn, query, top_k=n * 2,
+                                             scope=scope or None)
+                except Exception:
+                    vec_mems = []
+        if vec_mems:
+            by_mid = {r["memory_id"]: r for r in mem_rows}
+            missing = [mid for mid, _ in vec_mems if mid not in by_mid]
+            for mid in missing:
+                m = self.store.get(mid)
+                if m and m.get("status") == "active":
+                    by_mid[mid] = m
+            ranked_m = rrf_fuse([(r["memory_id"], 0.0) for r in mem_rows], vec_mems)
+            mem_rows = [by_mid[mid] for mid, _ in ranked_m if mid in by_mid]
+
+        rows = []
+        for row in combined_ev[:n]:
+            item = dict(row)
+            if isinstance(item.get("excerpt"), str):
+                item["excerpt"] = item["excerpt"][:600]
+            rows.append(item)
+        facts = []
+        for row in mem_rows[:n]:
+            item = dict(row)
+            item.pop("evidence", None)
+            facts.append(item)
+        out = {"query": query, "evidence": rows, "memory": facts,
+               "abstained": not rows and not facts,
+               "note": "引用时给出处；没有返回就说明本机台账没有记录"}
+        if kg_edges:
+            out["graph_edges"] = [{"src": e.get("src"), "rel": e.get("rel"),
+                                   "dst": e.get("dst"), "evidence_id": e.get("evidence_id")}
+                                  for e in kg_edges[:n]]
+        return out
 
 
 def main():
     _ensure_utf8()
     api = LocalApi()
-    # Behaviour matches the usual personal-assistant memory contract: the model
-    # decides per turn whether the question refers to earlier conversations, and
-    # quoted excerpts therefore enter this conversation like any other retrieval.
-    # Outlook stays out of the model surface; that evidence is not registered.
+    # Digested Outlook evidence is recallable alongside local conversation/document evidence;
+    # live Outlook access still requires explicit owner-configured folders.
     server = build_server(api, register_email_ingest=True, register_live_email=True,
-                          register_email_recall=False, register_memory_tools=False,
-                          instructions="Local personal memory. Use the recall tool when the user refers to earlier conversations, decisions or preferences. Outlook mail is read only on explicit request, inside the folders the owner configured.")
+                          register_email_recall=True, register_memory_tools=False,
+                          register_memory_graph=True,
+                          instructions="Local personal memory. Call remember immediately when the user states an explicit preference, decision, or fact to keep. Call recall when referring to earlier conversations, decisions, preferences, or digested Outlook mail. Call memory_graph(evidence_only=True) for multi-hop entity relations. Live Outlook mail is read only on explicit request, inside owner-configured folders.")
 
     @server.tool(name="configure_sources")
     def tool_configure(sources: list[str], outlook_sync: bool | None = None, outlook_folder: str = "",
@@ -317,34 +557,38 @@ def main():
             print(f"aimem sync failed: {type(exc).__name__}", file=sys.stderr)
             return {"status": "failed", "error_type": type(exc).__name__}
 
-    @server.tool(name="recall")
+    def tool_remember_impl(api_obj, content: str, kind: str = "fact", key: str = "",
+                           value: str = "", scope: str = "global", predicate: str = "") -> dict:
+        return api_obj.remember(content, kind=kind, key=key, value=value,
+                                scope=scope, predicate=predicate)
+
+    @server.tool(name="remember")
+    def tool_remember(content: str, kind: str = "fact", key: str = "", value: str = "",
+                      scope: str = "global", predicate: str = "") -> dict:
+        """当用户在对话中明确表达偏好、要求、决定或需要长期记住的事实时，立即调用本工具写入本地台账（秒级完成，不等待后台向量化）。
+        kind 可选 preference / decision / identity / fact；偏好类会同步刷新下次对话的系统提示。"""
+        try:
+            return tool_remember_impl(api, content, kind=kind, key=key, value=value,
+                                      scope=scope, predicate=predicate)
+        except Exception as exc:
+            print(f"aimem remember failed: {type(exc).__name__}", file=sys.stderr)
+            return {"status": "failed", "error_type": type(exc).__name__}
+
+    from aimem.mcp_server import read_only_tool_kwargs
+
+    @server.tool(name="recall", **read_only_tool_kwargs(server))
     def tool_recall(query: str, scope: str = "", limit: int = 3) -> dict:
-        """当用户本轮问题指向此前的对话、决定、约定或偏好时，先调用本工具再回答：例如“上次”“之前说好的”
+        """当用户本轮问题指向此前的对话、决定、约定、偏好或已入库邮件时，先调用本工具再回答：例如“上次”“之前说好的”
         “我们定过什么”“我以前偏好什么”。普通寒暄、与旧事无关的新问题不要调用。
-        返回本机台账中最多三条带出处的原文摘录与已生效结论；返回为空就是没有记录，不要编造。
+        返回本机台账中最多三条带出处的原文摘录、已生效结论及关联图谱边；返回为空就是没有记录，不要编造。
         只引用返回的原文与来源，不要把摘录改写成结论。"""
         try:
-            n = max(1, min(int(limit or 3), 5))
-            evidence = api.evidence_search(query, limit=n)
-            memories = api.memory_search(query, scope=scope or None, limit=n)
-            rows = []
-            for row in (evidence.get("results") or [])[:n]:
-                item = dict(row)
-                if isinstance(item.get("excerpt"), str):
-                    item["excerpt"] = item["excerpt"][:600]
-                rows.append(item)
-            facts = []
-            for row in (memories.get("results") or [])[:n]:
-                item = dict(row)
-                item.pop("evidence", None)
-                facts.append(item)
-            return {"query": query, "evidence": rows, "memory": facts,
-                    "abstained": bool(evidence.get("abstained", not rows)),
-                    "note": "引用时给出处；没有返回就说明本机台账没有记录"}
+            return api.recall(query, scope=scope, limit=limit)
         except Exception as exc:
             print(f"aimem recall failed: {type(exc).__name__}", file=sys.stderr)
             return {"status": "unavailable"}
 
+    maybe_start_passive_sync(api.cfg)
     server.run()
 
 

@@ -27,10 +27,7 @@ class MemoryStore:
 
     def _log_event(self, event_type: str, memory_id: str, note=None, **extra) -> None:
         if self._journal:
-            try:
-                self._journal(event_type, memory_id, note, **extra)
-            except Exception:
-                pass
+            self._journal(event_type, memory_id, note, **extra)
 
     # ---------------- evidence ----------------
     def add_evidence(self, *, kind, source_type, source_id, locator="", speaker="",

@@ -237,6 +237,23 @@ class ConflictAndBatchTest(unittest.TestCase):
         preds = {r[0] for r in conn.execute("SELECT predicate FROM conflict")}
         self.assertEqual(preds, {"身份"})
 
+    def test_digest_promotes_high_confidence_llm_candidates(self):
+        from aimem.scheduler import digest
+        tmp = tempfile.mkdtemp()
+        cfg = make_cfg(tmp)
+        conn = connect(cfg.db_path)
+        init_db(conn)
+        store = MemoryStore(conn)
+        hi_id, _, _ = store.add_memory(
+            predicate="偏好", value="使用 pytest", source_type="llm:test",
+            status="candidate", confidence=0.90)
+        lo_id, _, _ = store.add_memory(
+            predicate="偏好", value="使用 unittest", source_type="llm:test",
+            status="candidate", confidence=0.89)
+        digest(cfg)
+        self.assertEqual(store.get(hi_id)["status"], "active")
+        self.assertEqual(store.get(lo_id)["status"], "candidate")
+
     def test_batch_id_and_retract(self):
         tmp = tempfile.mkdtemp()
         cfg = make_cfg(tmp)

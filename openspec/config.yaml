@@ -1,0 +1,30 @@
+schema: spec-driven
+
+context: |
+  Project: ds_aimem (local personal AI memory module + DSH Desktop plugin).
+  Threat Model: T1 single-user local trusted work environment (personal machine, single owner).
+  Out of Scope: multi-user / shared-session delegation isolation (owner_chat.py), Neo4j/pgvector/Docker, open-domain LLM entity merging.
+  Runtime Targets:
+    - Cross-platform Python core (>=3.10) with SQLite + FTS5 + local file artifacts.
+    - Windows x64 DSH Desktop 0.2.2-rc.5 plugin (Node.js + Python 3.12 + ephemeral llama-server.exe with bge-small-zh-v1.5-q8_0.gguf).
+  Core Invariants:
+    - Fail-closed external journal: retract/reject/supersede MUST NOT silently swallow journal write errors.
+    - Verbatim quote anchoring: llm_extract and kg_extract items require exact substring quote in evidence body.
+    - Outlook folder boundary: Outlook mail is read/synced only from owner-configured folders.
+    - Zero-external-infra: SQLite + local BGE GGUF only.
+
+rules:
+  proposal:
+    - Explicitly declare Threat Model (T1), In-Scope changes, and Out-of-Scope non-goals.
+  design:
+    - Keep design.md under 150 lines; cover invariants, data flow, and failure/fallback behavior.
+  tasks:
+    - Include 3 to 8 adversarial test cases and split Cross-Platform Core Gate vs Windows/DSH/Local-BGE Gate.
+
+operations:
+  apply:
+    guidance:
+      - Run targeted unit tests after each logical increment.
+  archive:
+    guidance:
+      - Verify openspec validate passes and run 1+1 blind review before archiving.
