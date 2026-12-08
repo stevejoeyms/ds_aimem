@@ -591,6 +591,79 @@ class PluginRuntimeVNextTest(unittest.TestCase):
                 embedding_runtime._ACTIVE_CHILDREN.discard(fake)
                 embedding_runtime._SHUTTING_DOWN = False
 
+    def test_wrong_model_space_triggers_embedding_and_activity_tracking(self):
+        from aimem.embed import LOCAL_BGE_DIM
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            cfg.embedding = {"provider": "local-bge", "enabled": True}
+            conn = connect(cfg.db_path)
+            init_db(conn)
+            with conn:
+                conn.execute(
+                    "INSERT INTO memory(memory_id, subject, predicate, value, status, source_type, recorded_at)"
+                    " VALUES('m-space', 'user', '事实', 'v1', 'active', 'dsh_chat', '2026-01-01T00:00:00Z')"
+                )
+                conn.execute(
+                    "INSERT INTO memory_embedding(memory_id, model, dim, vec) VALUES(?,?,?,?)",
+                    ("m-space", "wrong-space:other-model", LOCAL_BGE_DIM, b"\x00" * (4 * LOCAL_BGE_DIM)),
+                )
+            conn.close()
+            self.assertTrue(plugin_runtime._has_unembedded_active(cfg))
+
+            api = plugin_runtime.LocalApi(cfg)
+            try:
+                before = plugin_runtime._get_last_mcp_activity()
+                time.sleep(0.01)
+                api.status()
+                after_status = plugin_runtime._get_last_mcp_activity()
+                self.assertGreater(after_status, before)
+                time.sleep(0.01)
+                api.memory_graph(node="nonexistent", evidence_only=True)
+                self.assertGreater(plugin_runtime._get_last_mcp_activity(), after_status)
+            finally:
+                api.conn.close()
+
+    def test_main_shutdown_sequence_cleans_up_monitor_passive_and_children(self):
+        import embedding_runtime
+
+        events = []
+
+        class _FakeServer:
+            def run(self):
+                events.append("server.run")
+                raise RuntimeError("eof")
+
+        class _FakeMonitor:
+            def start(self):
+                events.append("monitor.start")
+                return True
+
+            def stop(self, timeout=10.0):
+                events.append(("monitor.stop", timeout))
+
+        fake_api = types.SimpleNamespace(cfg=_make_cfg(tempfile.gettempdir()))
+        with mock.patch.object(plugin_runtime, "_ensure_utf8"), \
+             mock.patch.object(plugin_runtime, "create_server", return_value=(_FakeServer(), fake_api)), \
+             mock.patch.object(plugin_runtime, "maybe_start_passive_sync", side_effect=lambda *_a, **_kw: events.append("passive.start") or True), \
+             mock.patch.object(plugin_runtime, "IdleSyncMonitor", return_value=_FakeMonitor()), \
+             mock.patch.object(plugin_runtime, "join_passive_sync", side_effect=lambda timeout=10.0: events.append(("passive.join", timeout))), \
+             mock.patch.object(embedding_runtime, "terminate_active_children", side_effect=lambda timeout=5.0: events.append(("children.terminate", timeout)) or 0):
+            with self.assertRaises(RuntimeError):
+                plugin_runtime.main()
+
+        self.assertEqual(
+            events,
+            [
+                "passive.start",
+                "monitor.start",
+                "server.run",
+                ("monitor.stop", 10.0),
+                ("passive.join", 10.0),
+                ("children.terminate", 5.0),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
