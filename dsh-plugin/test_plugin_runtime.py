@@ -545,6 +545,52 @@ class PluginRuntimeVNextTest(unittest.TestCase):
                 mon.stop(timeout=2.0)
             self.assertGreaterEqual(attempts["n"], 2)
 
+    def test_terminate_active_children_reaps_running_child(self):
+        import embedding_runtime
+
+        events = []
+
+        class _FakeChild:
+            def __init__(self):
+                self.alive = True
+
+            def poll(self):
+                return None if self.alive else 0
+
+            def terminate(self):
+                events.append("terminate")
+                self.alive = False
+
+            def wait(self, timeout=None):
+                events.append(("wait", timeout))
+                return 0
+
+        fake = _FakeChild()
+        with embedding_runtime._CHILDREN_LOCK:
+            embedding_runtime._ACTIVE_CHILDREN.add(fake)
+        try:
+            count = embedding_runtime.terminate_active_children(timeout=2.0)
+            self.assertEqual(count, 1)
+            self.assertEqual(events[0], "terminate")
+            self.assertEqual(events[1], ("wait", 2.0))
+
+            # Once shutting down, local_embedding must refuse to spawn new children
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "embed" / "bin").mkdir(parents=True)
+                (root / "embed" / "bge-small-zh-v1.5-q8_0.gguf").write_bytes(b"g")
+                (root / "embed" / "bin" / "llama-server.exe").write_bytes(b"e")
+                cfg = _make_cfg(tmp)
+                cfg.embedding = {"provider": "local-bge", "enabled": True}
+                with mock.patch.object(embedding_runtime.subprocess, "Popen") as mock_popen:
+                    with embedding_runtime.local_embedding(root, cfg):
+                        pass
+                    mock_popen.assert_not_called()
+        finally:
+            with embedding_runtime._CHILDREN_LOCK:
+                embedding_runtime._ACTIVE_CHILDREN.discard(fake)
+                embedding_runtime._SHUTTING_DOWN = False
+
 
 if __name__ == "__main__":
     unittest.main()

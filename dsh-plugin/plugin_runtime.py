@@ -884,6 +884,11 @@ def main():
     finally:
         monitor.stop(timeout=10.0)
         join_passive_sync(timeout=10.0)
+        try:
+            from embedding_runtime import terminate_active_children
+            terminate_active_children(timeout=5.0)
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
