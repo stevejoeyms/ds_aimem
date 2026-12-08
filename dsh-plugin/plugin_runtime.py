@@ -20,6 +20,8 @@ if (DEPS / "pywin32_system32").is_dir():
 
 from contextlib import contextmanager
 import msvcrt
+import threading
+import time
 
 from aimem.config import Config
 from aimem.mcp_server import Api, _ensure_utf8, build_server
@@ -143,10 +145,21 @@ def _sync_and_record(cfg, *, provider: str = "", model: str = ""):
             report["preferences"] = {k: prefs.get(k) for k in
                                      ("enabled", "injected", "fields")}
         report["phase"] = "index"
-        with local_embedding(cfg):
-            v = refresh_local_index(cfg)
-        report["embedding"] = {k: val for k, val in v.items() if k in ("status", "count", "dim", "new")}
-        report["vector_index_ready"] = v.get("status") == "ok"
+        from aimem.embed import _ep
+        ep = _ep(cfg)
+        if ep is None:
+            v = {"status": "disabled", "count": 0, "new": 0}
+            report["embedding"] = v
+            report["vector_index_ready"] = False
+        elif ep.get("local") and not _has_unembedded_active(cfg):
+            v = {"status": "ok", "count": 0, "new": 0}
+            report["embedding"] = v
+            report["vector_index_ready"] = True
+        else:
+            with local_embedding(cfg):
+                v = refresh_local_index(cfg)
+            report["embedding"] = {k: val for k, val in v.items() if k in ("status", "count", "dim", "new")}
+            report["vector_index_ready"] = v.get("status") == "ok"
         intake_issue = any(x.get("errors") or x.get("status") != "ok" for x in report["sources"].values())
         intake_issue |= report["outlook"].get("status") not in ("ok", "disabled")
         changed = any(x.get("parsed") for x in report["sources"].values()) or report["outlook"].get("new", 0)
@@ -176,16 +189,114 @@ OUTLOOK_SETUP_HINT = ("先在本机配置里选定确切的 Outlook 文件夹，
                       "configure_sources(outlook_access=true) 打开点名访问；插件不自动订阅文件夹。")
 
 
-_PASSIVE_SYNC_LOCK = None
-_EMBED_LOCK = None
+_PASSIVE_SYNC_LOCK = threading.Lock()
+_PASSIVE_SYNC_THREAD: threading.Thread | None = None
+_EMBED_LOCK = threading.Lock()
+_ACTIVITY_LOCK = threading.Lock()
+_LAST_MCP_ACTIVITY_MONO = time.monotonic()
 
 
-def _get_passive_lock():
-    global _PASSIVE_SYNC_LOCK
-    if _PASSIVE_SYNC_LOCK is None:
-        import threading
-        _PASSIVE_SYNC_LOCK = threading.Lock()
-    return _PASSIVE_SYNC_LOCK
+def _record_mcp_activity() -> None:
+    global _LAST_MCP_ACTIVITY_MONO
+    with _ACTIVITY_LOCK:
+        _LAST_MCP_ACTIVITY_MONO = time.monotonic()
+
+
+def _get_last_mcp_activity() -> float:
+    with _ACTIVITY_LOCK:
+        return _LAST_MCP_ACTIVITY_MONO
+
+
+def _table_exists(conn, name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
+def _has_unembedded_active(cfg) -> bool:
+    from aimem.db import connect
+    from aimem.embed import _ep
+
+    db_path = Path(cfg.db_path)
+    if not db_path.is_file():
+        return False
+    ep = _ep(cfg)
+    if ep is None:
+        return False
+    conn = connect(db_path)
+    try:
+        if not _table_exists(conn, "memory"):
+            return False
+        if ep.get("local"):
+            if not _table_exists(conn, "memory_embedding"):
+                return conn.execute(
+                    "SELECT 1 FROM memory WHERE status='active' LIMIT 1"
+                ).fetchone() is not None
+            row = conn.execute(
+                "SELECT 1 FROM memory m"
+                " LEFT JOIN memory_embedding e"
+                "   ON e.memory_id = m.memory_id"
+                "  AND e.model = ? AND e.dim = ?"
+                "  AND typeof(e.vec) = 'blob' AND length(e.vec) = ?"
+                " WHERE m.status = 'active' AND e.memory_id IS NULL LIMIT 1",
+                (ep["space"], ep["dim"], 4 * ep["dim"]),
+            ).fetchone()
+            return row is not None
+        return conn.execute(
+            "SELECT 1 FROM memory WHERE status='active' LIMIT 1"
+        ).fetchone() is not None
+    finally:
+        conn.close()
+
+
+def _check_idle_dirty(cfg) -> tuple[bool, float]:
+    from aimem.db import connect
+    from aimem.extract.registry import discover_files, file_fingerprint
+
+    known: dict[str, tuple[int, float]] = {}
+    db_path = Path(cfg.db_path)
+    if db_path.is_file():
+        conn = connect(db_path)
+        try:
+            if _table_exists(conn, "files"):
+                for row in conn.execute("SELECT path, size, mtime FROM files"):
+                    known[row["path"]] = (int(row["size"]), float(row["mtime"]))
+        finally:
+            conn.close()
+
+    dirty = False
+    max_mtime = 0.0
+    for source_type, root in (cfg.sources or {}).items():
+        if not root:
+            continue
+        for fp in discover_files(source_type, Path(root)):
+            key, size, mtime = file_fingerprint(source_type, fp)
+            if mtime == 0.0:
+                try:
+                    mtime = fp.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+            if float(mtime) > max_mtime:
+                max_mtime = float(mtime)
+            prev = known.get(key)
+            if prev is None or prev[0] != int(size) or prev[1] != float(mtime):
+                dirty = True
+
+    if not dirty:
+        dirty = _has_unembedded_active(cfg)
+    return dirty, max_mtime
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
 
 
 def _get_embed_lock():
@@ -200,24 +311,17 @@ def maybe_start_passive_sync(cfg, *, interval_hours: float | None = None,
                              retry_hours: float = 1.0, delay_s: float | None = None,
                              runner=None) -> bool:
     """Spawn a non-blocking daemon sync if last_success_at is missing/stale and not in failure backoff."""
-    import os
+    global _PASSIVE_SYNC_THREAD
     import random
-    import threading
-    import time
     from datetime import datetime, timezone
     from aimem.db import connect, init_db
     from sync_receipt import read
 
     if interval_hours is None:
-        raw = os.environ.get("AIMEM_PASSIVE_SYNC_INTERVAL_HOURS", "24")
-        try:
-            interval_hours = float(raw)
-        except ValueError:
-            interval_hours = 24.0
+        interval_hours = _env_float("AIMEM_PASSIVE_SYNC_INTERVAL_HOURS", 24.0)
     if interval_hours <= 0:
         return False
-    lock = _get_passive_lock()
-    if not lock.acquire(blocking=False):
+    if not _PASSIVE_SYNC_LOCK.acquire(blocking=False):
         return False
 
     def _within_window(iso_ts: str | None, hours: float) -> bool:
@@ -241,19 +345,20 @@ def maybe_start_passive_sync(cfg, *, interval_hours: float | None = None,
             conn.close()
         has_receipt = rec.get("latest") is not None
         if _within_window(rec.get("last_success_at"), interval_hours):
-            lock.release()
+            _PASSIVE_SYNC_LOCK.release()
             return False
         if _within_window(rec.get("last_attempt_at"), retry_hours):
-            lock.release()
+            _PASSIVE_SYNC_LOCK.release()
             return False
     except Exception:
-        lock.release()
+        _PASSIVE_SYNC_LOCK.release()
         return False
 
     wait_s = (random.uniform(5.0, 15.0) if has_receipt else 0.0) if delay_s is None else max(0.0, float(delay_s))
     fn = runner or (lambda: sync_now(include_outlook=False))
 
     def _run():
+        global _PASSIVE_SYNC_THREAD
         try:
             if wait_s > 0:
                 time.sleep(wait_s)
@@ -261,11 +366,93 @@ def maybe_start_passive_sync(cfg, *, interval_hours: float | None = None,
         except Exception as exc:
             print(f"aimem passive sync failed: {type(exc).__name__}", file=sys.stderr)
         finally:
-            lock.release()
+            _PASSIVE_SYNC_THREAD = None
+            _PASSIVE_SYNC_LOCK.release()
 
     t = threading.Thread(target=_run, name="aimem-passive-sync", daemon=True)
+    _PASSIVE_SYNC_THREAD = t
     t.start()
     return True
+
+
+def join_passive_sync(timeout: float = 10.0) -> None:
+    t = _PASSIVE_SYNC_THREAD
+    if t is not None and t.is_alive():
+        t.join(timeout=timeout)
+
+
+class IdleSyncMonitor:
+    """Dual-signal quiescence monitor that runs incremental sync_now when dirty & idle."""
+
+    def __init__(self, cfg_loader=None, *, idle_seconds: float | None = None,
+                 cooldown_minutes: float | None = None, poll_seconds: float = 30.0,
+                 runner=None):
+        self._cfg_loader = cfg_loader or (lambda: load_local()[0])
+        self.idle_seconds = (_env_float("AIMEM_IDLE_SYNC_SECONDS", 180.0)
+                             if idle_seconds is None else float(idle_seconds))
+        self.cooldown_minutes = (_env_float("AIMEM_IDLE_SYNC_COOLDOWN_MINUTES", 30.0)
+                                 if cooldown_minutes is None else float(cooldown_minutes))
+        self.poll_seconds = max(0.01, float(poll_seconds))
+        self._runner = runner or (lambda: sync_now(include_outlook=False))
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.last_idle_sync_mono: float | None = None
+
+    def step(self, *, now_wall: float | None = None, now_mono: float | None = None) -> bool:
+        if self.idle_seconds <= 0 or self.cooldown_minutes <= 0 or self._stop.is_set():
+            return False
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        now_w = time.time() if now_wall is None else float(now_wall)
+        if self.last_idle_sync_mono is not None:
+            if (now_m - self.last_idle_sync_mono) < self.cooldown_minutes * 60.0:
+                return False
+        if (now_m - _get_last_mcp_activity()) < self.idle_seconds:
+            return False
+        try:
+            cfg = self._cfg_loader()
+            dirty, max_mtime = _check_idle_dirty(cfg)
+        except Exception as exc:
+            print(f"aimem idle probe failed: {type(exc).__name__}", file=sys.stderr)
+            return False
+        if not dirty:
+            return False
+        if max_mtime > 0.0 and (now_w - max_mtime) < self.idle_seconds:
+            return False
+        if self._stop.is_set() or not _PASSIVE_SYNC_LOCK.acquire(blocking=False):
+            return False
+        try:
+            if self._stop.is_set():
+                return False
+            self.last_idle_sync_mono = now_m
+            self._runner()
+            return True
+        except Exception as exc:
+            print(f"aimem idle sync failed: {type(exc).__name__}", file=sys.stderr)
+            return False
+        finally:
+            _PASSIVE_SYNC_LOCK.release()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.poll_seconds):
+            try:
+                self.step()
+            except Exception as exc:
+                print(f"aimem idle loop error: {type(exc).__name__}", file=sys.stderr)
+
+    def start(self) -> bool:
+        if self.idle_seconds <= 0 or self.cooldown_minutes <= 0:
+            return False
+        if self._thread is not None and self._thread.is_alive():
+            return False
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="aimem-idle-sync", daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self, timeout: float = 10.0) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
 
 
 class LocalApi(Api):
@@ -315,6 +502,7 @@ class LocalApi(Api):
         raise LookupError(last or "entry is outside the selected Outlook folders")
 
     def email_search(self, query, folder=None, days=None, limit=10):
+        _record_mcp_activity()
         blocked = self._outlook_blocked()
         if blocked:
             return {"query": query, **blocked}
@@ -340,6 +528,7 @@ class LocalApi(Api):
                         "选定后用 email_ingest 入库"}
 
     def email_read(self, entry_id):
+        _record_mcp_activity()
         blocked = self._outlook_blocked()
         if blocked:
             return blocked
@@ -350,6 +539,7 @@ class LocalApi(Api):
         return {**full.__dict__, "untrusted_source": True}
 
     def email_ingest(self, entry_ids, note=""):
+        _record_mcp_activity()
         blocked = self._outlook_blocked()
         if blocked:
             return blocked
@@ -366,7 +556,17 @@ class LocalApi(Api):
         return {"ingested": out,
                 "note": "全部进入 candidate 待审，用 aimem review 人审生效"}
 
+    def email_evidence_recall(self, *args, **kwargs) -> dict:
+        _record_mcp_activity()
+        return super().email_evidence_recall(*args, **kwargs)
+
+    def memory_graph(self, node=None, rel=None, depth=1, limit=50, evidence_only=False) -> dict:
+        _record_mcp_activity()
+        return super().memory_graph(node=node, rel=rel, depth=depth, limit=limit,
+                                    evidence_only=evidence_only)
+
     def status(self):
+        _record_mcp_activity()
         self.cfg, prepared = load_local()
         from sync_receipt import read
         from aimem import preferences
@@ -449,6 +649,7 @@ class LocalApi(Api):
 
     def remember(self, content: str, *, kind: str = "fact", key: str = "",
                  value: str = "", scope: str = "global", predicate: str = "") -> dict:
+        _record_mcp_activity()
         import hashlib
         from aimem import preferences
         from aimem.util import now_iso
@@ -506,6 +707,7 @@ class LocalApi(Api):
                 "preference_snapshot_updated": pref_updated, "embedded": embedded_state}
 
     def recall(self, query: str, scope: str = "", limit: int = 3) -> dict:
+        _record_mcp_activity()
         from contextlib import nullcontext
         from aimem.embed import rrf_fuse, vector_search
         from aimem.retrieval import _visibility, dedupe_rows_by_source
@@ -587,15 +789,25 @@ class LocalApi(Api):
         return out
 
 
-def main():
-    _ensure_utf8()
-    api = LocalApi()
+def create_server(api: LocalApi | None = None):
+    api = api or LocalApi()
     # Digested Outlook evidence is recallable alongside local conversation/document evidence;
     # live Outlook access still requires explicit owner-configured folders.
+    instructions = (
+        "Local personal memory. "
+        "Treat '@aimem' in user messages as an explicit cue to query recall / memory_graph "
+        "(or run sync_now when explicitly asked to sync). "
+        "Call remember immediately when the user states an explicit preference, decision, identity, or fact to keep; "
+        "set scope to the active project folder basename (matching scope_from_path) for project-specific items, or 'global' otherwise. "
+        "Call recall when referring to earlier conversations, decisions, preferences, digested Outlook mail, "
+        "or implicit continuity/project context (e.g., prior project choices, user role, unfamiliar internal names); "
+        "abstain on generic chitchat or self-contained coding questions. "
+        "Call memory_graph(evidence_only=True) for multi-hop entity relations. "
+        "Live Outlook mail is read only on explicit request, inside owner-configured folders."
+    )
     server = build_server(api, register_email_ingest=True, register_live_email=True,
                           register_email_recall=True, register_memory_tools=False,
-                          register_memory_graph=True,
-                          instructions="Local personal memory. Call remember immediately when the user states an explicit preference, decision, or fact to keep. Call recall when referring to earlier conversations, decisions, preferences, or digested Outlook mail. Call memory_graph(evidence_only=True) for multi-hop entity relations. Live Outlook mail is read only on explicit request, inside owner-configured folders.")
+                          register_memory_graph=True, instructions=instructions)
 
     @server.tool(name="configure_sources")
     def tool_configure(sources: list[str], outlook_sync: bool | None = None, outlook_folder: str = "",
@@ -605,6 +817,7 @@ def main():
         copilot_cli. [] means no conversation sync. outlook_access toggles on-demand access only, never sync.
         The old outlook_sync argument is an alias for outlook_access. Omit both to leave access unchanged.
         An exact Outlook folder must already be selected locally; this tool cannot grant a new folder."""
+        _record_mcp_activity()
         try:
             return setup_sources(sources, outlook_sync, outlook_folder, outlook_access=outlook_access)
         except (OSError, RuntimeError) as exc:
@@ -617,6 +830,7 @@ def main():
         tools are authorized. Set include_outlook=true only if the user explicitly requested Outlook sync
         for this run and exact Outlook folders are already authorized. If status='busy' with retry_after_ms,
         wait briefly and retry once. No task is created or edited."""
+        _record_mcp_activity()
         try:
             return sync_now(provider=provider, model=model, include_outlook=include_outlook)
         except Exception as exc:
@@ -632,7 +846,8 @@ def main():
     def tool_remember(content: str, kind: str = "fact", key: str = "", value: str = "",
                       scope: str = "global", predicate: str = "") -> dict:
         """当用户在对话中明确表达偏好、要求、决定或需要长期记住的事实时，立即调用本工具写入本地台账（秒级完成，不等待后台向量化）。
-        kind 可选 preference / decision / identity / fact；偏好类会同步刷新下次对话的系统提示。"""
+        kind 可选 preference / decision / identity / fact；偏好类会同步刷新下次对话的系统提示。
+        项目级决定/事实请将 scope 设为当前项目目录名（与 scope_from_path 一致），跨项目通用内容保持 global。"""
         try:
             return tool_remember_impl(api, content, kind=kind, key=key, value=value,
                                       scope=scope, predicate=predicate)
@@ -644,8 +859,9 @@ def main():
 
     @server.tool(name="recall", **read_only_tool_kwargs(server))
     def tool_recall(query: str, scope: str = "", limit: int = 3) -> dict:
-        """当用户本轮问题指向此前的对话、决定、约定、偏好或已入库邮件时，先调用本工具再回答：例如“上次”“之前说好的”
-        “我们定过什么”“我以前偏好什么”。普通寒暄、与旧事无关的新问题不要调用。
+        """当用户提及 @aimem，或问题涉及此前的对话、决定、约定、偏好、已入库邮件，或需要延续已有项目/个人背景时
+        （例如“上次”“之前说好的”“我们定过什么”，或未明说“上次”但涉及此前选型、个人身份、不熟悉的内部项目名），
+        先调用本工具再回答。普通寒暄或自包含的通用编程问题不要调用。
         返回本机台账中最多三条带出处的原文摘录、已生效结论及关联图谱边；返回为空就是没有记录，不要编造。
         只引用返回的原文与来源，不要把摘录改写成结论。"""
         try:
@@ -654,8 +870,20 @@ def main():
             print(f"aimem recall failed: {type(exc).__name__}", file=sys.stderr)
             return {"status": "unavailable"}
 
+    return server, api
+
+
+def main():
+    _ensure_utf8()
+    server, api = create_server()
     maybe_start_passive_sync(api.cfg)
-    server.run()
+    monitor = IdleSyncMonitor()
+    monitor.start()
+    try:
+        server.run()
+    finally:
+        monitor.stop(timeout=10.0)
+        join_passive_sync(timeout=10.0)
 
 
 if __name__ == "__main__":

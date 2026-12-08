@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -6,6 +7,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
@@ -265,6 +267,283 @@ class PluginRuntimeVNextTest(unittest.TestCase):
         # Case 2: pywin32 bogus UTC tzinfo on local wall-clock
         item2 = types.SimpleNamespace(PropertyAccessor=FakeProp(), ReceivedTime=local_now.replace(tzinfo=timezone.utc))
         self.assertEqual(_safe_received_utc(item2), expected_utc)
+
+    def test_idle_sync_dual_signal_dsh_zstd_and_preschema_db(self):
+        import zstandard as zstd
+        from aimem.extract.registry import file_fingerprint
+        from sync_receipt import record
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            dsh_root = Path(tmp) / "dsh_sessions"
+            sess_dir = dsh_root / "proj" / "session-1"
+            sess_dir.mkdir(parents=True)
+            zst_path = sess_dir / "session.v4.jsonl.zstd"
+            zst_path.write_bytes(zstd.ZstdCompressor().compress(b'{"type":"session","cwd":"/tmp/proj"}\n'))
+            cfg.sources = {"dsh": str(dsh_root)}
+
+            # Missing memory.db must not create it
+            self.assertFalse(plugin_runtime._has_unembedded_active(cfg))
+            self.assertFalse(cfg.db_path.exists())
+
+            # Receipt-only pre-schema DB must not crash
+            record(cfg, {"status": "ok", "finished_at": "2099-01-01T00:00:00Z"})
+            self.assertTrue(cfg.db_path.exists())
+            dirty, max_mtime = plugin_runtime._check_idle_dirty(cfg)
+            self.assertTrue(dirty)
+            self.assertGreater(max_mtime, 0.0)
+
+            # Initialize full schema; recent last_success_at within 24h must NOT block idle sync
+            conn = connect(cfg.db_path)
+            init_db(conn)
+            conn.close()
+
+            calls = []
+            mon = plugin_runtime.IdleSyncMonitor(
+                cfg_loader=lambda: cfg, idle_seconds=60.0, cooldown_minutes=30.0,
+                runner=lambda: calls.append(1),
+            )
+            now_m = time.monotonic() + 120.0
+            with mock.patch.object(plugin_runtime, "_get_last_mcp_activity", return_value=now_m - 120.0):
+                # Active file mtime suppresses idle sync
+                self.assertFalse(mon.step(now_wall=max_mtime + 10.0, now_mono=now_m))
+                # Quiet file mtime + quiet MCP fires once
+                self.assertTrue(mon.step(now_wall=max_mtime + 120.0, now_mono=now_m))
+                self.assertEqual(len(calls), 1)
+                # Idle cooldown blocks immediate re-fire
+                self.assertFalse(mon.step(now_wall=max_mtime + 121.0, now_mono=now_m + 1.0))
+
+            # Active MCP activity suppresses idle sync even when file is quiet
+            mon2 = plugin_runtime.IdleSyncMonitor(
+                cfg_loader=lambda: cfg, idle_seconds=60.0, cooldown_minutes=30.0,
+                runner=lambda: calls.append(2),
+            )
+            with mock.patch.object(plugin_runtime, "_get_last_mcp_activity", return_value=now_m - 10.0):
+                self.assertFalse(mon2.step(now_wall=max_mtime + 120.0, now_mono=now_m))
+            self.assertEqual(len(calls), 1)
+
+            # Clean files table entry matching fingerprint clears dirty flag
+            key, size, mtime = file_fingerprint("dsh", sess_dir)
+            conn = connect(cfg.db_path)
+            with conn:
+                conn.execute(
+                    "INSERT INTO files(path, source, size, mtime, status) VALUES(?,?,?,?,?)",
+                    (key, "dsh", size, mtime, "ok"),
+                )
+            conn.close()
+            dirty_after, _ = plugin_runtime._check_idle_dirty(cfg)
+            self.assertFalse(dirty_after)
+
+    def test_idle_sync_disable_switches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            with mock.patch.dict(os.environ, {"AIMEM_IDLE_SYNC_SECONDS": "0"}):
+                mon = plugin_runtime.IdleSyncMonitor(cfg_loader=lambda: cfg)
+                self.assertFalse(mon.start())
+                self.assertFalse(mon.step())
+            with mock.patch.dict(os.environ, {"AIMEM_IDLE_SYNC_SECONDS": "60", "AIMEM_IDLE_SYNC_COOLDOWN_MINUTES": "0"}):
+                mon2 = plugin_runtime.IdleSyncMonitor(cfg_loader=lambda: cfg)
+                self.assertFalse(mon2.start())
+                self.assertFalse(mon2.step())
+
+    def test_sync_and_record_embedding_guards(self):
+        from aimem.embed import LOCAL_BGE_DIM, LOCAL_BGE_MODEL, LOCAL_BGE_SPACE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            cfg.embedding = {"provider": "local-bge", "enabled": True}
+            conn = connect(cfg.db_path)
+            init_db(conn)
+            conn.close()
+
+            with mock.patch("aimem.scheduler.sync", return_value={"sources": {}, "email": {"status": "disabled"}, "dreaming": {"status": "ok"}, "counts": {}, "graph": {}}), \
+                 mock.patch.object(plugin_runtime, "local_embedding") as mock_le:
+                # (a) 0 active rows -> skips local_embedding, vector_index_ready=True
+                r0 = plugin_runtime._sync_and_record(cfg)
+                self.assertTrue(r0["vector_index_ready"])
+                self.assertEqual(r0["embedding"]["status"], "ok")
+                mock_le.assert_not_called()
+
+                # (b) cached under LOCAL_BGE_SPACE + model -> skips local_embedding
+                conn = connect(cfg.db_path)
+                with conn:
+                    conn.execute(
+                        "INSERT INTO memory(memory_id, subject, predicate, value, status, source_type, recorded_at)"
+                        " VALUES('m1', 'user', '事实', 'v1', 'active', 'dsh_chat', '2026-01-01T00:00:00Z')"
+                    )
+                    conn.execute(
+                        "INSERT INTO memory_embedding(memory_id, model, dim, vec) VALUES(?,?,?,?)",
+                        ("m1", LOCAL_BGE_SPACE + LOCAL_BGE_MODEL, LOCAL_BGE_DIM, b"\x00" * (4 * LOCAL_BGE_DIM)),
+                    )
+                conn.close()
+                r1 = plugin_runtime._sync_and_record(cfg)
+                self.assertTrue(r1["vector_index_ready"])
+                mock_le.assert_not_called()
+
+                # (c) truncated blob -> _has_unembedded_active=True -> invokes local_embedding
+                conn = connect(cfg.db_path)
+                with conn:
+                    conn.execute("UPDATE memory_embedding SET vec = ? WHERE memory_id = 'm1'", (b"\x00\x01",))
+                conn.close()
+                with mock.patch("aimem.scheduler.refresh_local_index", return_value={"status": "ok", "count": 1, "dim": LOCAL_BGE_DIM, "new": 1}):
+                    r2 = plugin_runtime._sync_and_record(cfg)
+                    self.assertTrue(r2["vector_index_ready"])
+                    mock_le.assert_called_once()
+
+                # (d) embedding.enabled=False -> skips local_embedding, vector_index_ready=False
+                mock_le.reset_mock()
+                cfg.embedding = {"provider": "local-bge", "enabled": False}
+                r3 = plugin_runtime._sync_and_record(cfg)
+                self.assertFalse(r3["vector_index_ready"])
+                self.assertEqual(r3["embedding"]["status"], "disabled")
+                mock_le.assert_not_called()
+
+    def test_idle_sync_clean_shutdown_and_passive_join(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            cfg.embedding = {"provider": "local-bge", "enabled": True}
+            api = plugin_runtime.LocalApi(cfg)
+            try:
+                api.remember("记住要跑完整测试", kind="fact", scope="proj")
+            finally:
+                api.conn.close()
+
+            started = threading.Event()
+            release = threading.Event()
+            calls = []
+
+            def blocking_runner():
+                calls.append(1)
+                started.set()
+                release.wait(timeout=3.0)
+
+            mon = plugin_runtime.IdleSyncMonitor(
+                cfg_loader=lambda: cfg, idle_seconds=0.01, cooldown_minutes=30.0,
+                poll_seconds=0.02, runner=blocking_runner,
+            )
+            with mock.patch.object(plugin_runtime, "_get_last_mcp_activity", return_value=0.0):
+                self.assertTrue(mon.start())
+                self.assertTrue(started.wait(timeout=2.0))
+                release.set()
+                mon.stop(timeout=2.0)
+            self.assertEqual(len(calls), 1)
+            self.assertFalse(mon._thread.is_alive())
+
+            # Test passive sync join helper
+            started2 = threading.Event()
+            release2 = threading.Event()
+            ok = plugin_runtime.maybe_start_passive_sync(
+                cfg, interval_hours=24,
+                runner=lambda: (started2.set(), release2.wait(timeout=2.0)),
+            )
+            self.assertTrue(ok)
+            self.assertTrue(started2.wait(timeout=2.0))
+            release2.set()
+            plugin_runtime.join_passive_sync(timeout=2.0)
+
+    def test_create_server_guidance_and_preference_isolation(self):
+        class _FakeFastMCP:
+            def __init__(self, _name, instructions=""):
+                self.instructions = instructions
+                self.tools = {}
+
+            def tool(self, name=None, **_kwargs):
+                def _dec(fn):
+                    self.tools[name or fn.__name__] = fn
+                    return fn
+                return _dec
+
+        fake_fastmcp = types.ModuleType("mcp.server.fastmcp")
+        fake_fastmcp.FastMCP = _FakeFastMCP
+        fake_server_mod = types.ModuleType("mcp.server")
+        fake_mcp_mod = types.ModuleType("mcp")
+        with mock.patch.dict(sys.modules, {
+            "mcp": fake_mcp_mod,
+            "mcp.server": fake_server_mod,
+            "mcp.server.fastmcp": fake_fastmcp,
+        }), tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            api = plugin_runtime.LocalApi(cfg)
+            try:
+                server, _ = plugin_runtime.create_server(api)
+                self.assertIn("@aimem", server.instructions)
+                self.assertIn("@aimem", server.tools["recall"].__doc__)
+                self.assertIn("scope", server.tools["remember"].__doc__)
+
+                api.remember("项目使用 PostgreSQL", kind="decision", scope="orion")
+                self.assertFalse((cfg.home / "prompt-preferences.json").exists())
+            finally:
+                api.conn.close()
+
+    def test_idle_sync_remember_dirty_error_cooldown_and_live_cfg(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg1 = _make_cfg(tmp)
+            cfg1.embedding = {"provider": "local-bge", "enabled": True}
+            api = plugin_runtime.LocalApi(cfg1)
+            try:
+                api.remember("remembered fact without sources", kind="fact", scope="proj")
+            finally:
+                api.conn.close()
+
+            seen_cfgs = []
+
+            def failing_runner():
+                seen_cfgs.append(current_cfg.sources)
+                raise RuntimeError("boom")
+
+            current_cfg = cfg1
+            mon = plugin_runtime.IdleSyncMonitor(
+                cfg_loader=lambda: current_cfg, idle_seconds=60.0, cooldown_minutes=30.0,
+                runner=failing_runner,
+            )
+            now_m = time.monotonic() + 120.0
+            with mock.patch.object(plugin_runtime, "_get_last_mcp_activity", return_value=now_m - 120.0):
+                # Fires on remember-only dirty row even though runner fails
+                self.assertFalse(mon.step(now_wall=time.time(), now_mono=now_m))
+                self.assertEqual(len(seen_cfgs), 1)
+                # Cooldown prevents immediate retry after failure
+                self.assertFalse(mon.step(now_wall=time.time(), now_mono=now_m + 5.0))
+                self.assertEqual(len(seen_cfgs), 1)
+
+            # Live cfg reload picks up new source
+            cfg2 = _make_cfg(tmp)
+            cfg2.embedding = {"provider": "local-bge", "enabled": True}
+            dsh2 = Path(tmp) / "live_dsh"
+            dsh2.mkdir()
+            cfg2.sources = {"dsh": str(dsh2)}
+            current_cfg = cfg2
+            with mock.patch.object(plugin_runtime, "_get_last_mcp_activity", return_value=now_m - 120.0):
+                self.assertFalse(mon.step(now_wall=time.time(), now_mono=now_m + 3600.0))
+            self.assertEqual(seen_cfgs[-1], {"dsh": str(dsh2)})
+
+    def test_idle_sync_probe_error_does_not_kill_monitor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            cfg.embedding = {"provider": "local-bge", "enabled": True}
+            api = plugin_runtime.LocalApi(cfg)
+            try:
+                api.remember("remembered fact for probe recovery", kind="fact", scope="proj")
+            finally:
+                api.conn.close()
+
+            attempts = {"n": 0}
+            done = threading.Event()
+
+            def flaky_loader():
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise OSError("transient lock")
+                return cfg
+
+            mon = plugin_runtime.IdleSyncMonitor(
+                cfg_loader=flaky_loader, idle_seconds=0.01, cooldown_minutes=30.0,
+                poll_seconds=0.02, runner=lambda: done.set(),
+            )
+            with mock.patch.object(plugin_runtime, "_get_last_mcp_activity", return_value=0.0):
+                self.assertTrue(mon.start())
+                self.assertTrue(done.wait(timeout=2.0))
+                mon.stop(timeout=2.0)
+            self.assertGreaterEqual(attempts["n"], 2)
 
 
 if __name__ == "__main__":
