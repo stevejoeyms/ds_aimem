@@ -12,7 +12,7 @@
 
 ## 2. Serialized `recall` & Bounded `dsh_chat` Vector Catch-Up
 - In `dsh-plugin/plugin_runtime.py`, `recall()` currently enters `local_embedding(self.cfg)` without `_get_embed_lock()`, allowing a second `llama-server.exe` to spawn concurrently with `remember()`'s background `_embed_one()` thread.
-- Add `_acquire_embed_lock(timeout: float = 5.0)` context manager:
+- Add `_acquire_embed_lock(timeout: float = 5.0)` context manager (`recall` currently calls it with `timeout=15.0`; Stage 2 measured this as a 15 s silent stall on the interactive path — see `e2e-windows-0.1.20.md` F1):
   - Attempts `_get_embed_lock().acquire(timeout=timeout)`.
   - If acquired, releases on exit; if timed out (e.g. a large initial `sync` is running), yields without raising so interactive `recall` never deadlocks or hangs indefinitely.
 - Inside `recall()`'s `with embed_ctx:`, if `can_embed` and `(self.cfg.embedding or {}).get("base_url")`:

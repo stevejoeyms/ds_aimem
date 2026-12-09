@@ -26,7 +26,7 @@
 >
 > **结果**：SC-01 / SC-03 / SC-04 / SC-05 / SC-06 **通过**；**SC-07 在 `0.1.19` 上不通过**（该产物无 `terminate_active_children()`/`_SHUTTING_DOWN`，实测关闭 stdin 时 `llama-server.exe` 残留 2/2，hard kill 2/2；上游 `ddc9fb6` 起已修，hybrid 实测 graceful 2/2 干净）；SC-02 / SC-08 **不适用于 `0.1.19`**（该产物不含 `@aimem` 指引；上游 `e2e_release.py` 所需构建资产不在仓库内）。三者同性质：断言依赖的机制/资产不在被测产物内，记为**已知范围限制**，不作为本次发布门禁失败，但 SC-07 需在 release note 标 known issue。
 >
-> **SC-07 补测说明（2026-12-09）**：上一轮判“通过”系取样偏差（在 `local_embedding` 尚未拉起时就关闭 stdin）。本轮在“子进程已出现、`memory_embedding` 尚未落库”的 busy 窗口内退出，矩阵与原始输出见 `.aimem-e2e/SC07-DOSSIER.md`。
+> **SC-07 补测说明（2026-12-09）**：上一轮判“通过”系取样偏差（在 `local_embedding` 尚未拉起时就关闭 stdin）。本轮在“子进程已出现、`memory_embedding` 尚未落库”的 busy 窗口内退出，矩阵与原始输出见 `.aimem-e2e/SC07-DOSSIER.md`。**后续（2026-12-09）**：`a378733` 引入 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 后，同一 busy 窗口（33.5 MB + LISTENING）硬杀 2/2 零残留（16 ms 内消失），graceful 2/2 仍干净；详见 [`../vnext-e2e-hardening/e2e-windows-0.1.20.md`](../vnext-e2e-hardening/e2e-windows-0.1.20.md)。
 >
 > **SC-01 断言修正（方案 A，本次唯一对本文档的实质改动）**：原正例断言中的"不启动 `llama-server.exe`"与实现不符，已改为"允许后台异步拉起、但不得阻塞返回"。理由（代码级，非环境问题）：`remember` 命中 `_can_embed()` 时起后台线程 `aimem-remember-embed` → `local_embedding(cfg)`，函数本身立即返回 `embedded:"pending"`；本产物 `plugin_runtime.py:503`、上游 HEAD `ca6675a` `plugin_runtime.py:704` 行为一致，且 `test_plugin_runtime.py` 覆盖该路径。Windows 实测：`remember` 返回（1.19 s 含初始化 / 0.01 s）后约 1.3 s 出现 1 个 `llama-server.exe`，数秒后自行退出，返回路径未被阻塞。
 >
