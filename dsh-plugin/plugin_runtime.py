@@ -156,8 +156,9 @@ def _sync_and_record(cfg, *, provider: str = "", model: str = ""):
             report["embedding"] = v
             report["vector_index_ready"] = True
         else:
-            with local_embedding(cfg):
-                v = refresh_local_index(cfg)
+            with _get_embed_lock():
+                with local_embedding(cfg):
+                    v = refresh_local_index(cfg)
             report["embedding"] = {k: val for k, val in v.items() if k in ("status", "count", "dim", "new")}
             report["vector_index_ready"] = v.get("status") == "ok"
         intake_issue = any(x.get("errors") or x.get("status") != "ok" for x in report["sources"].values())
@@ -305,6 +306,56 @@ def _get_embed_lock():
         import threading
         _EMBED_LOCK = threading.Lock()
     return _EMBED_LOCK
+
+
+@contextmanager
+def _acquire_embed_lock(timeout: float = 15.0):
+    """Acquire _get_embed_lock() up to timeout seconds; yields True iff acquired."""
+    lock = _get_embed_lock()
+    acquired = lock.acquire(timeout=timeout)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
+
+
+def _catchup_pending_remember_embeddings(cfg, conn, limit: int = 10) -> int:
+    """Embed bounded active dsh_chat memories lacking valid embeddings in the active session."""
+    if not _table_exists(conn, "memory") or not _table_exists(conn, "memory_embedding"):
+        return 0
+    from aimem.embed import _ep, embed_memory
+
+    ep = _ep(cfg)
+    if not ep:
+        return 0
+    dim = ep.get("dim")
+    if ep.get("local") and dim:
+        rows = conn.execute(
+            "SELECT m.memory_id, m.subject, m.predicate, m.value FROM memory m"
+            " LEFT JOIN memory_embedding e ON e.memory_id=m.memory_id"
+            " AND e.model=? AND e.dim=? AND typeof(e.vec)='blob' AND length(e.vec)=?"
+            " WHERE m.status='active' AND m.source_type='dsh_chat' AND e.memory_id IS NULL"
+            " ORDER BY m.recorded_at DESC LIMIT ?",
+            (ep["space"], dim, 4 * dim, int(limit))).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT m.memory_id, m.subject, m.predicate, m.value FROM memory m"
+            " LEFT JOIN memory_embedding e ON e.memory_id=m.memory_id AND e.model=?"
+            " WHERE m.status='active' AND m.source_type='dsh_chat' AND e.memory_id IS NULL"
+            " ORDER BY m.recorded_at DESC LIMIT ?",
+            (ep["space"], int(limit))).fetchall()
+    embedded = 0
+    for r in rows:
+        text = " ".join((r["subject"] or "", r["predicate"] or "", r["value"] or "")).strip()
+        if not text:
+            continue
+        try:
+            if embed_memory(cfg, conn, r["memory_id"], text):
+                embedded += 1
+        except Exception:
+            pass
+    return embedded
 
 
 def maybe_start_passive_sync(cfg, *, interval_hours: float | None = None,
@@ -702,9 +753,12 @@ class LocalApi(Api):
                     print(f"aimem remember embed failed: {type(exc).__name__}", file=sys.stderr)
 
             threading.Thread(target=_embed_one, name="aimem-remember-embed", daemon=True).start()
-        return {"status": "remembered" if status == "active" else status,
-                "memory_id": mid, "inserted": inserted, "predicate": pred,
-                "preference_snapshot_updated": pref_updated, "embedded": embedded_state}
+        out = {"status": "remembered" if status == "active" else status,
+               "memory_id": mid, "inserted": inserted, "predicate": pred,
+               "preference_snapshot_updated": pref_updated, "embedded": embedded_state}
+        if embedded_state == "pending":
+            out["retry_after_ms"] = 2000
+        return out
 
     def recall(self, query: str, scope: str = "", limit: int = 3) -> dict:
         _record_mcp_activity()
@@ -715,49 +769,56 @@ class LocalApi(Api):
         n = max(1, min(int(limit or 3), 5))
         can_embed = self._can_embed()
         min_score = (self.cfg.embedding or {}).get("min_semantic_score")
-        embed_ctx = local_embedding(self.cfg) if (can_embed and not (self.cfg.embedding or {}).get("base_url")) else nullcontext()
-        with embed_ctx:
-            semantic_fn = self._semantic_evidence if can_embed else None
-            ev_non_mail = self.evidence_search(query, limit=n * 2, semantic=semantic_fn, max_per_source=1,
-                                               min_semantic_score=min_score)
-            ev_mail = self.email_evidence_recall(query, limit=n, semantic=semantic_fn, max_per_source=1,
-                                                 min_semantic_score=min_score)
-            combined_ev = list(ev_non_mail.get("results") or []) + list(ev_mail.get("results") or [])
-            kg_edges, kg_ev = self._kg_hits(query, limit=n * 2)
-            if combined_ev or kg_ev:
-                by_eid = {r["evidence_id"]: r for r in combined_ev}
-                missing_kg_eids = [eid for eid, _ in kg_ev if eid not in by_eid]
-                if missing_kg_eids:
-                    marks = ",".join("?" for _ in missing_kg_eids)
-                    filters, args = _visibility(self.conn, source_type=None, source_id=None)
-                    for r in self.conn.execute(
-                        f"SELECT e.* FROM evidence e WHERE e.evidence_id IN ({marks})" + filters,
-                        [*missing_kg_eids, *args]):
-                        row = dict(r, match="graph", untrusted_source=True)
-                        by_eid[row["evidence_id"]] = row
-                        combined_ev.append(row)
-                fused_eids = rrf_fuse(
-                    [(r["evidence_id"], 0.0) for r in (ev_non_mail.get("results") or [])],
-                    [(r["evidence_id"], 0.0) for r in (ev_mail.get("results") or [])],
-                    kg_ev,
-                )
-                ordered = [by_eid[eid] for eid, _ in fused_eids if eid in by_eid]
-                seen_ord = {x["evidence_id"] for x in ordered}
-                for r in combined_ev:
-                    if r["evidence_id"] not in seen_ord:
-                        ordered.append(r)
-                        seen_ord.add(r["evidence_id"])
-                combined_ev = dedupe_rows_by_source(ordered, n, max_per_source=1)
+        needs_local = bool(can_embed and not (self.cfg.embedding or {}).get("base_url"))
+        lock_ctx = _acquire_embed_lock(timeout=15.0) if needs_local else nullcontext(True)
+        with lock_ctx as lock_acquired:
+            if needs_local and not lock_acquired:
+                can_embed = False
+            embed_ctx = local_embedding(self.cfg) if (can_embed and needs_local) else nullcontext()
+            with embed_ctx:
+                if can_embed and (self.cfg.embedding or {}).get("base_url"):
+                    _catchup_pending_remember_embeddings(self.cfg, self.conn, limit=10)
+                semantic_fn = self._semantic_evidence if can_embed else None
+                ev_non_mail = self.evidence_search(query, limit=n * 2, semantic=semantic_fn, max_per_source=1,
+                                                   min_semantic_score=min_score)
+                ev_mail = self.email_evidence_recall(query, limit=n, semantic=semantic_fn, max_per_source=1,
+                                                     min_semantic_score=min_score)
+                combined_ev = list(ev_non_mail.get("results") or []) + list(ev_mail.get("results") or [])
+                kg_edges, kg_ev = self._kg_hits(query, limit=n * 2)
+                if combined_ev or kg_ev:
+                    by_eid = {r["evidence_id"]: r for r in combined_ev}
+                    missing_kg_eids = [eid for eid, _ in kg_ev if eid not in by_eid]
+                    if missing_kg_eids:
+                        marks = ",".join("?" for _ in missing_kg_eids)
+                        filters, args = _visibility(self.conn, source_type=None, source_id=None)
+                        for r in self.conn.execute(
+                            f"SELECT e.* FROM evidence e WHERE e.evidence_id IN ({marks})" + filters,
+                            [*missing_kg_eids, *args]):
+                            row = dict(r, match="graph", untrusted_source=True)
+                            by_eid[row["evidence_id"]] = row
+                            combined_ev.append(row)
+                    fused_eids = rrf_fuse(
+                        [(r["evidence_id"], 0.0) for r in (ev_non_mail.get("results") or [])],
+                        [(r["evidence_id"], 0.0) for r in (ev_mail.get("results") or [])],
+                        kg_ev,
+                    )
+                    ordered = [by_eid[eid] for eid, _ in fused_eids if eid in by_eid]
+                    seen_ord = {x["evidence_id"] for x in ordered}
+                    for r in combined_ev:
+                        if r["evidence_id"] not in seen_ord:
+                            ordered.append(r)
+                            seen_ord.add(r["evidence_id"])
+                    combined_ev = dedupe_rows_by_source(ordered, n, max_per_source=1)
 
-            memories = self.memory_search(query, scope=scope or None, limit=n * 2)
-            mem_rows = list(memories.get("results") or [])
-            vec_mems = []
-            if can_embed:
-                try:
-                    vec_mems = vector_search(self.cfg, self.conn, query, top_k=n * 2,
-                                             scope=scope or None)
-                except Exception:
-                    vec_mems = []
+                memories = self.memory_search(query, scope=scope or None, limit=n * 2)
+                mem_rows = list(memories.get("results") or [])
+                vec_mems = []
+                if can_embed:
+                    try:
+                        vec_mems = vector_search(self.cfg, self.conn, query, top_k=n * 2,
+                                                 scope=scope or None)
+                    except Exception:
+                        vec_mems = []
         if vec_mems:
             by_mid = {r["memory_id"]: r for r in mem_rows}
             missing = [mid for mid, _ in vec_mems if mid not in by_mid]

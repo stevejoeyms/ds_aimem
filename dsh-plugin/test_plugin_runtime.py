@@ -664,6 +664,148 @@ class PluginRuntimeVNextTest(unittest.TestCase):
             ],
         )
 
+    def test_remember_pending_includes_retry_after_ms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            cfg.embedding = {"provider": "local-bge", "enabled": True}
+            api = plugin_runtime.LocalApi(cfg)
+            try:
+                with mock.patch.object(api, "_can_embed", return_value=True), \
+                     mock.patch.object(threading.Thread, "start"):
+                    res = api.remember("Project Nova uses DuckDB", kind="decision", scope="nova")
+                self.assertEqual(res["embedded"], "pending")
+                self.assertEqual(res["retry_after_ms"], 2000)
+
+                with mock.patch.object(api, "_can_embed", return_value=False):
+                    res_off = api.remember("No embed", kind="fact", scope="nova")
+                self.assertEqual(res_off["embedded"], "disabled")
+                self.assertNotIn("retry_after_ms", res_off)
+            finally:
+                api.conn.close()
+
+    def test_recall_serializes_lock_and_catches_up_dsh_chat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            cfg.embedding = {"provider": "local-bge", "enabled": True}
+            api = plugin_runtime.LocalApi(cfg)
+            try:
+                with mock.patch.object(api, "_can_embed", return_value=False):
+                    r1 = api.remember("Orion uses PostgreSQL", kind="decision", scope="orion")
+                    mid = r1["memory_id"]
+
+                # Also insert a non-dsh_chat memory that should NOT be caught up by recall
+                with api.conn:
+                    api.conn.execute(
+                        "INSERT INTO memory(memory_id, subject, predicate, value, status, source_type, recorded_at)"
+                        " VALUES('m-file-skip', 'user', '事实', 'file fact', 'active', 'dsh_session', '2026-01-01T00:00:00Z')"
+                    )
+
+                # Case 1: lock busy -> recall degrades cleanly without spawning local_embedding
+                busy_lock = threading.Lock()
+                busy_lock.acquire()
+                orig_acquire = plugin_runtime._acquire_embed_lock
+                try:
+                    with mock.patch.object(plugin_runtime, "_get_embed_lock", return_value=busy_lock), \
+                         mock.patch.object(plugin_runtime, "_acquire_embed_lock", side_effect=lambda timeout=15.0: orig_acquire(timeout=0.02)), \
+                         mock.patch.object(api, "_can_embed", return_value=True), \
+                         mock.patch.object(plugin_runtime, "local_embedding") as mock_le:
+                        out_busy = api.recall("Orion PostgreSQL", scope="orion")
+                    mock_le.assert_not_called()
+                    self.assertTrue(out_busy["memory"])
+                finally:
+                    busy_lock.release()
+
+                # Case 2: lock free -> recall catches up only dsh_chat active row before searching
+                embedded_ids = []
+                from contextlib import contextmanager
+
+                @contextmanager
+                def _fake_local_embed(c):
+                    c.embedding["base_url"] = "http://127.0.0.1:1/v1"
+                    try:
+                        yield
+                    finally:
+                        c.embedding.pop("base_url", None)
+
+                with mock.patch.object(api, "_can_embed", return_value=True), \
+                     mock.patch.object(plugin_runtime, "local_embedding", side_effect=_fake_local_embed), \
+                     mock.patch("aimem.embed.embed_memory", side_effect=lambda _c, _conn, m, _t: embedded_ids.append(m) or True), \
+                     mock.patch("aimem.embed.vector_search", return_value=[]):
+                    api.recall("Orion PostgreSQL", scope="orion")
+                self.assertEqual(embedded_ids, [mid])
+            finally:
+                api.conn.close()
+
+    def test_sync_and_record_holds_embed_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            cfg.embedding = {"provider": "local-bge", "enabled": True}
+            from contextlib import contextmanager
+            held_during_embed = []
+            lock = plugin_runtime._get_embed_lock()
+
+            @contextmanager
+            def _fake_le(_cfg):
+                held_during_embed.append(lock.locked())
+                yield
+
+            import aimem.scheduler
+            import sync_receipt
+
+            with mock.patch.object(aimem.scheduler, "sync", return_value={"sources": {}, "email": {"status": "disabled"}, "dreaming": {"status": "ok"}, "counts": {}, "graph": {}}), \
+                 mock.patch.object(plugin_runtime, "_has_unembedded_active", return_value=True), \
+                 mock.patch.object(plugin_runtime, "local_embedding", side_effect=_fake_le), \
+                 mock.patch.object(aimem.scheduler, "refresh_local_index", return_value={"status": "ok", "count": 1, "new": 1, "dim": 512}), \
+                 mock.patch.object(sync_receipt, "record"):
+                rep = plugin_runtime._sync_and_record(cfg)
+            self.assertEqual(held_during_embed, [True])
+            self.assertEqual(rep["status"], "ok")
+
+    def test_assign_child_to_job_and_failure_fallback(self):
+        import embedding_runtime
+
+        class _FakeK32:
+            def __init__(self, set_ok=1, assign_ok=1):
+                self.set_ok = set_ok
+                self.assign_ok = assign_ok
+                self.calls = []
+
+            def CreateJobObjectW(self, sec, name):
+                self.calls.append("CreateJobObjectW")
+                return 1234
+
+            def SetInformationJobObject(self, job, cls, info, size):
+                self.calls.append(("SetInformationJobObject", job, cls, size))
+                return self.set_ok
+
+            def AssignProcessToJobObject(self, job, proc):
+                self.calls.append(("AssignProcessToJobObject", job, proc))
+                return self.assign_ok
+
+            def CloseHandle(self, h):
+                self.calls.append(("CloseHandle", h))
+                return 1
+
+        child = types.SimpleNamespace(_handle=9999)
+        prev_job = embedding_runtime._JOB_HANDLE
+        try:
+            embedding_runtime._JOB_HANDLE = None
+            k32_fail = _FakeK32(set_ok=0)
+            with mock.patch.object(embedding_runtime, "_is_windows", return_value=True), \
+                 mock.patch.object(embedding_runtime, "_get_kernel32", return_value=k32_fail):
+                self.assertFalse(embedding_runtime._assign_child_to_job(child))
+            self.assertIn(("CloseHandle", 1234), k32_fail.calls)
+            self.assertIsNone(embedding_runtime._JOB_HANDLE)
+
+            k32_ok = _FakeK32(set_ok=1, assign_ok=1)
+            with mock.patch.object(embedding_runtime, "_is_windows", return_value=True), \
+                 mock.patch.object(embedding_runtime, "_get_kernel32", return_value=k32_ok):
+                self.assertTrue(embedding_runtime._assign_child_to_job(child))
+            self.assertEqual(embedding_runtime._JOB_HANDLE, 1234)
+            self.assertIn(("AssignProcessToJobObject", 1234, 9999), k32_ok.calls)
+        finally:
+            embedding_runtime._JOB_HANDLE = prev_job
+
 
 if __name__ == "__main__":
     unittest.main()
