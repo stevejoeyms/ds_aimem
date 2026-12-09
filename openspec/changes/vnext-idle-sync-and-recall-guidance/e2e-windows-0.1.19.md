@@ -1,9 +1,8 @@
 # Windows x64 E2E 记录 + SC-07 补充取证与全量问题清单（2026-12-09）
 
-> 本文件由本地工作区的 `.aimem-e2e/SC07-DOSSIER.md` 同步而来。文中 `.aimem-e2e/...` 指的是**本地证据目录**（含探针脚本与原始输出），未随仓库提交；需要复跑时按文中 §5 的命令在本地重建。
+> 本文件由本地工作区的 `.aimem-e2e/SC07-DOSSIER.md` 同步而来。文中 `.aimem-e2e/...` 指的是**本地证据目录**（含探针脚本与原始输出），未随仓库提交；需要复跑时按文中第 5 节的命令在本地重建。
 >
 > 结论一句话：被测产物 `@local/aimem-memory 0.1.19` 在 Windows x64 + DSH `0.2.2-rc.5` 下，8 个 draft 场景 **5 通过 / 1 不通过但属产物范围外（SC-07）/ 2 不适用（SC-02、SC-08）**；SC-07 的问题（退出时残留 `llama-server.exe`）由上游 `ddc9fb6` 修复，本轮已用 hybrid 构建验证。
-
 > 用途：上一轮把 SC-07 判成“通过”，本轮补测后发现那是**取样偏差**；`0.1.19` 在真实窗口下会残留 `llama-server.exe`。本文档把证据、代码依据、复现命令，以及本次 E2E 遇到的全部问题与未验证假设一次性交出去，供后续模型/owner 接手。
 
 ---
@@ -125,7 +124,7 @@ SC-01 时间线实测（`probe_sc01_timeline3.py`，官方 `mcp` 客户端，DB 
 | # | 问题 | 根因 | 处置 / 现状 |
 | --- | --- | --- | --- |
 | 1 | 版本口径对不上（GitHub Releases API 返回 `[]`） | 发布资产未公开 | 用户定：`0.2.2 r5` ≡ `0.2.2-rc.5`，被测产物 = 本机 `0.1.19` |
-| 2 | SC-01 断言“不许起 `llama-server.exe`”与实现冲突 | draft 按“零副作用”写，实现是异步向量化 | 方案 A：改 draft 断言（保留行为），理由见 `CLOSURE-2026-12-09.md` `1 |
+| 2 | SC-01 断言“不许起 `llama-server.exe`”与实现冲突 | draft 按“零副作用”写，实现是异步向量化 | 方案 A：改 draft 断言（保留行为），理由见 `CLOSURE-2026-12-09.md` 第 1 节 |
 | 3 | SC-02 `@aimem` 在 `0.1.19` 不存在 | 功能未进该产物 | 记“不适用（产物范围外）”，MCP 层行为另行通过 |
 | 4 | SC-08 `e2e_release.py` 跑不起来 | 仓库内缺 `dsh-plugin/build-assets/` 与 `dist/*.tgz` | 记“不适用（产物范围外）” |
 | 5 | **ACL 事故**：临时目录删不掉，`icacls /grant` 报 Access denied | 上一轮把目标 DACL 整份换成 deny-only，`WRITE_DAC` 一起丢了；文档曾误判“需要管理员” | 已闭环：`takeown /f <叶子>` → `icacls <叶子> /reset` → 删（普通权限即可）。3 个 fixture 已删净 |
@@ -158,6 +157,6 @@ SC-01 时间线实测（`probe_sc01_timeline3.py`，官方 `mcp` 客户端，DB 
 ## 8. 给下一个模型的动作清单
 
 - **若发布 `0.1.19`**：release note 标 known issue —— “退出 DSH 时若正在向量化，可能残留 1 个 `llama-server.exe`（数秒后可手动结束，或重启 DSH 后消失）”。
-- **若必须满足 SC-07 graceful**：pick `ddc9fb6`（或 cherry-pick 该 commit 的 `dsh-plugin` 变更），再用 `5 第 2 段命令复跑，期望 `child_survived_8s=false`。
-- **若要彻底**：Job Object 方案（见 `7 第 1 条）。
-- 其它待 owner 动作：`verification.md` 的改动提交、`tasks.md` Stage 2 勾选、`openspec archive`（两个 change）。
+- **若必须满足 SC-07 graceful**：pick `ddc9fb6`（或 cherry-pick 该 commit 的 `dsh-plugin` 变更），再用本文档第 5 节的第 2 段命令复跑，期望 `child_survived_8s=false`。
+- **若要彻底**：Job Object 方案（见本文档第 7 节第 1 条）。
+- 其它待 owner 动作：`verification.md` 与本记录已提交并推送（分支 `e2e/win-x64-0.1.19-2026-12-09`，`main` 未动）；剩下 `tasks.md` Stage 2 勾选与 `openspec archive`（两个 change）。
