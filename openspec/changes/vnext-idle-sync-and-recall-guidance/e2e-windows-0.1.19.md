@@ -85,6 +85,23 @@ hybrid 的 `child_first_seen_s≈5.5 s`（`0.1.19` 为 `≈2.1 s`）是 HEAD 那
 
 ---
 
+### 4.1 硬杀补测（`probe_sc07_hardkill.py`，n=5 + 60 s 存活观察）
+
+流程就是最朴素的那条：`remember` 一条 → 轮询到 `llama-server.exe` 出现 → `taskkill /F` 杀掉 MCP 父进程（**不带 `/T`**）→ 等 8 s 看残留。每轮用独立 `AIMEM_HOME`，杀完显式清理并复核。
+
+| 轮次 | 子进程出现 | 杀父时向量行数 | 父进程退出 | +8 s 仍存活 | WorkingSet | 监听端口 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 2.725 s | 0 | 0.021 s | 是 | 33.5 MB | 127.0.0.1:57502 |
+| 2 | 2.760 s | 0 | 0.021 s | 是 | 33.6 MB | 127.0.0.1:51851 |
+| 3 | 2.465 s | 0 | 0.021 s | 是 | 33.6 MB | 127.0.0.1:53911 |
+| 4 | 4.602 s | 0 | 0.021 s | 是 | 33.5 MB | 127.0.0.1:55275 |
+| 5 | 2.544 s | 0 | 0.021 s | 是 | 33.5 MB | 127.0.0.1:62610 |
+
+**5/5 全部残留。** 另做一次 60 s 存活观察（`PROBE_N=1 PROBE_WAIT=60`）：残留进程 60 s 后仍在、仍 `LISTENING`（`127.0.0.1:60620`）、`WorkingSet` 33.5 MB —— **不会自行退出**，必须人工结束或重启机器。
+
+`杀父时向量行数=0` 说明杀的时候模型还在加载、向量还没算完，正是 draft 要的那个窗口。测试结束后 `llama_leftover_final=0`（每轮都显式清理并复核）。
+---
+
 ## 5. 复现命令
 
 ```powershell
@@ -101,6 +118,8 @@ Copy-Item 'aimem-vnext-upstream\dsh-plugin\embedding_runtime.py' '.aimem-e2e\sta
 Copy-Item 'aimem-vnext-upstream\dsh-plugin\sync_receipt.py'      '.aimem-e2e\stage-hybrid\' -Force
 $env:PROBE_PKG="$PWD\.aimem-e2e\stage-hybrid"; $env:PROBE_MODES='graceful'; $env:PROBE_TAG='hy'
 & $py '.aimem-e2e\probe_sc07_exit_modes.py'
+& $py '.aimem-e2e\probe_sc07_hardkill.py'          # 硬杀专项：n=5，附残留画像
+$env:PROBE_N='1'; $env:PROBE_WAIT='60'; & $py '.aimem-e2e\probe_sc07_hardkill.py'   # 60 s 存活观察
 
 # 3) SC-01 向量落库时刻（回答“什么时候进向量索引”）
 & $py '.aimem-e2e\probe_sc01_timeline3.py'

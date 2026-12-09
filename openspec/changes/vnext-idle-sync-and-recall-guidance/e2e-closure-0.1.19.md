@@ -107,7 +107,7 @@
 | 关闭 stdin（graceful） | **残留 2/2**，存活 >8 s 且不自行退出 | **干净 2/2**（0.641 s / 0.020 s 消失） |
 | `taskkill /F`（不带 `/T`） | 残留 2/2 | 残留 2/2 |
 
-结论：SC-07 与 SC-02/SC-08 同性质——断言描述的是 HEAD 的机制，`0.1.19` 里没有，故记**不通过（产物范围外）**；`ddc9fb6` 起的构建 graceful 路径已修（本轮 hybrid 实测）。hard kill 任何版本都会残留（没有代码可执行），要根治只能 Job Object 或 `taskkill /T`。完整取证见 `.aimem-e2e/SC07-DOSSIER.md`。
+结论：SC-07 与 SC-02/SC-08 同性质——断言描述的是 HEAD 的机制，`0.1.19` 里没有，故记**不通过（产物范围外）**；`ddc9fb6` 起的构建 graceful 路径已修（本轮 hybrid 实测）。hard kill 任何版本都会残留（没有代码可执行），要根治只能 Job Object 或 `taskkill /T`。另做硬杀专项 `probe_sc07_hardkill.py`（n=5）：**5/5 残留**，各占 33.5 MB、各自 `LISTENING` 一个随机回环端口；其中一次 60 s 后仍在运行 → **不会自行退出**。完整取证见 `.aimem-e2e/SC07-DOSSIER.md` §4.1。
 ### SC-02 `@aimem` 显式触发 —— 不适用（产物范围外）
 
 - `0.1.19` 归档全文 grep `@aimem`：**0 命中**。其 `instructions`（`plugin_runtime.py:598`）只提示"提到此前对话/决定/偏好/已入库邮件时调 recall"，没有 `@aimem` 这一条。
