@@ -16,13 +16,25 @@
 
 ---
 
-## 2. Stage 2：Windows x64 / DSH Desktop 实机 E2E 必测场景（待执行）
+## 2. Stage 2：Windows x64 / DSH Desktop 实机 E2E 必测场景（已执行：5 通过 / 1 不通过（产物范围外）/ 2 不适用，见 §2.0）
 
 请在 **Windows x64 + DSH Desktop + 真实 `llama-server.exe`（`bge-small-zh-v1.5-q8_0.gguf`）** 下使用独立临时 `AIMEM_HOME` / `DSH_HOME` 执行以下 8 个场景；每个场景均需同时验证**正例结果**与**零副作用/反例拒绝**。
 
+### 2.0 执行记录（2026-12-09，Windows x64）
+
+> **环境**：DSH Desktop `0.2.2-rc.5`（≡ `0.2.2 r5`）、捆绑 Python 3.12.14 x64、被测产物 `@local/aimem-memory 0.1.19`（本机实装版本）、真实 `llama-server.exe` + `bge-small-zh-v1.5-q8_0.gguf`；全部场景使用隔离临时 `AIMEM_HOME` / `DSH_HOME`。
+>
+> **结果**：SC-01 / SC-03 / SC-04 / SC-05 / SC-06 **通过**；**SC-07 在 `0.1.19` 上不通过**（该产物无 `terminate_active_children()`/`_SHUTTING_DOWN`，实测关闭 stdin 时 `llama-server.exe` 残留 2/2，hard kill 2/2；上游 `ddc9fb6` 起已修，hybrid 实测 graceful 2/2 干净）；SC-02 / SC-08 **不适用于 `0.1.19`**（该产物不含 `@aimem` 指引；上游 `e2e_release.py` 所需构建资产不在仓库内）。三者同性质：断言依赖的机制/资产不在被测产物内，记为**已知范围限制**，不作为本次发布门禁失败，但 SC-07 需在 release note 标 known issue。
+>
+> **SC-07 补测说明（2026-12-09）**：上一轮判“通过”系取样偏差（在 `local_embedding` 尚未拉起时就关闭 stdin）。本轮在“子进程已出现、`memory_embedding` 尚未落库”的 busy 窗口内退出，矩阵与原始输出见 `.aimem-e2e/SC07-DOSSIER.md`。
+>
+> **SC-01 断言修正（方案 A，本次唯一对本文档的实质改动）**：原正例断言中的"不启动 `llama-server.exe`"与实现不符，已改为"允许后台异步拉起、但不得阻塞返回"。理由（代码级，非环境问题）：`remember` 命中 `_can_embed()` 时起后台线程 `aimem-remember-embed` → `local_embedding(cfg)`，函数本身立即返回 `embedded:"pending"`；本产物 `plugin_runtime.py:503`、上游 HEAD `ca6675a` `plugin_runtime.py:704` 行为一致，且 `test_plugin_runtime.py` 覆盖该路径。Windows 实测：`remember` 返回（1.19 s 含初始化 / 0.01 s）后约 1.3 s 出现 1 个 `llama-server.exe`，数秒后自行退出，返回路径未被阻塞。
+>
+> **证据与复跑**：`.aimem-e2e/CLOSURE-2026-12-09.md`（矩阵 + 数字 + 复跑命令）、`.aimem-e2e/STAGE2-WINDOWS-RESULTS.md`（历史证据）。
+
 ### SC-01：瞬时记忆（`remember`）秒级生效与偏好隔离
 - **步骤**：在新会话调用 `remember(content="以后用中文简洁回答，先给结论", kind="preference")`，再调用 `remember(content="Orion 项目采用 PostgreSQL", kind="decision", scope="orion")`。
-- **正例断言**：两次调用均秒级返回且不启动 `llama-server.exe`；`prompt-preferences.json` 仅包含 `language` / `verbosity` / `answer_order` 三个枚举指令。
+- **正例断言**：两次调用均秒级返回（≪1 s 级，不得阻塞在向量化上）；向量化允许由后台 `aimem-remember-embed` 线程异步拉起 `llama-server.exe` 完成、返回后自行退出；`prompt-preferences.json` 仅包含 `language` / `verbosity` / `answer_order` 三个枚举指令。*（2026-12-09 修正：原文为"且不启动 `llama-server.exe`"，与实现及上游 HEAD 不符，理由见 §2.0。）*
 - **零副作用断言**：`Orion` 项目事实/决策**不得**出现在 `prompt-preferences.json` 或新会话系统提示中；新开会话不提及“上次”时询问“Orion 用什么数据库”，模型应主动调用 `recall` 并带出处命中。
 
 ### SC-02：`@aimem` 与隐式延续触发 `recall`（含跨项目/降级）
@@ -50,7 +62,7 @@
 
 ### SC-07：优雅退出与零孤儿进程（`llama-server.exe`）
 - **步骤**：在 `local_embedding` 正在拉起或执行向量化期间关闭 MCP stdin（模拟 DSH 退出/重启），等待进程退出后检查任务管理器/进程表。
-- **正例断言**：`main()` 在 `finally` 中依次执行 `monitor.stop()`、`join_passive_sync()` 与 `terminate_active_children()`（`_SHUTTING_DOWN=True` 阻止并发新拉起）；退出后系统中**零残留**本次会话创建的 `llama-server.exe`。
+- **正例断言**：`main()` 在 `finally` 中依次执行 `monitor.stop()`、`join_passive_sync()` 与 `terminate_active_children()`（`_SHUTTING_DOWN=True` 阻止并发新拉起）；退出后系统中**零残留**本次会话创建的 `llama-server.exe`。*（2026-12-09 实测：`0.1.19` 不含上述机制，graceful/hard 各 2/2 残留 → 记不通过（产物范围外）；`ddc9fb6` 起的构建 graceful 2/2 干净。见 `.aimem-e2e/SC07-DOSSIER.md`。）*
 
 ### SC-08：既有 Windows Release / Outlook E2E 回归
 - **步骤**：运行仓库既有 Windows 实机门禁 `dsh-plugin/e2e_release.py` 与 `dsh-plugin/e2e_model_extraction.py`。
