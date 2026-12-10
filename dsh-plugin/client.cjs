@@ -72,68 +72,57 @@ window.__ModuleLoader__.load({
         + (status.llm && status.llm.enabled ? '；LLM 已启用' : '；LLM 未启用') + '。';
     }
 
+    function routeLabel(provider, model) {
+      if (provider && model) return provider + ' / ' + model;
+      return model || provider || '';
+    }
+
+    function modelNote(llm) {
+      const model = (llm && llm.model) || {};
+      const label = routeLabel(model.provider, model.model);
+      if (!label) return '模型：还没读到 DSH 的模型（可在「本地记忆」面板里选）。';
+      if (model.source === 'configured') return '模型：已固定 ' + label + '。';
+      return '模型：跟随 DSH 当前模型（' + label + '）。';
+    }
+
     function buildIncrementalPrompt() {
       return [
-        '【本地记忆 · 增量消化】',
+        '请做一次本地记忆的增量消化，直接执行，不用问我。',
         '',
-        '直接执行，不要提问，不要修改来源、授权或模型配置。',
-        '1. 调用 sync_now(include_outlook=true)。',
-        '2. 如果返回 busy，按 retry_after_ms 等待后重试一次；仍然 busy 就停止并说明。',
-        '3. 只回报统计：各来源 files/parsed/skipped/errors，邮件 new/seen/errors，向量 count/new，图谱变化，vector_index_ready。',
-        '4. 没有变化就明确说「无变化」。',
-        '5. 如果 Outlook 未授权，include_outlook=true 会返回 not_configured，这是预期结果，照实报告后继续。',
-        '6. 不要创建或修改定时任务，不要删除任何记忆或证据。',
+        '1. 调用 sync_now(include_outlook=true)；返回 busy 就按 retry_after_ms 等一次再重试，仍然 busy 就停下说明。',
+        '2. 只报告这次真实发生的变化：各来源的新增/跳过/错误数、邮件新增/已见/错误、向量补齐数、图谱变化和耗时。',
+        '3. 没有变化就直接说「无变化」。',
+        '4. Outlook 还没授权时，include_outlook=true 会返回 not_configured，这是预期结果，照实说一句继续。',
+        '5. 不要新建或修改定时任务，也不要修改来源、授权或模型配置，不要删除任何记忆或证据。',
       ].join('\n');
     }
 
     function buildInitializePrompt(status) {
       const mail = status && status.outlook && status.outlook.enabled
-        ? '已授权 ' + status.outlook.folders + ' 个文件夹'
-        : '未授权（只能由我在本机用 outlook select 授权，你不能新增文件夹）';
-      const model = status && status.llm && status.llm.model && status.llm.model.label;
-      const llm = status && status.llm && status.llm.enabled
-        ? '已启用（当前 DSH 模型 ' + (model || '未知') + '）'
-        : '未启用';
+        ? '已授权（' + status.outlook.folders + ' 个文件夹）'
+        : '未授权';
+      const llm = status && status.llm && status.llm.enabled ? '已启用' : '未启用';
       return [
-        '【本地记忆 · 初始化消化】',
+        '请帮我完成本地记忆的第一次消化：先看现状，只问我需要决定的事，然后一次跑完。',
         '',
-        '请按下面的访谈流程执行，不要跳步。',
-        '',
-        '当前只读快照：' + summarize(status),
+        '当前状态：' + summarize(status),
         '邮件授权：' + mail + '。',
-        'LLM 抽取：' + llm + '。',
+        'LLM 抽取：' + llm + '；' + modelNote(status && status.llm),
         '',
-        '第一步：先向我提问，一次把四组问题都列出来，编号作答',
-        '1. 这次要消化哪些来源？',
-        '   A. 只消化 DSH 会话（推荐，最快）',
-        '   B. DSH 会话 + Outlook 邮件',
-        '   C. DSH 会话 + Outlook 邮件 + 本机文档目录',
-        '2. Outlook 从哪个时间点开始回填？',
-        '   A. 只扫最近 3 天（不建历史）',
-        '   B. 从 2026-01-01 开始',
-        '   C. 从 2025-12-18 开始（CAC 首次上线）',
-        '   D. 自定义日期（请直接给 YYYY-MM-DD）',
-        '   注意：回填起点只能用本机命令行设置，而且每个文件夹每次同步只向历史推进 1 天，需要多次增量才能跑完。',
-        '3. 要不要启用 LLM 抽取？',
-        '   A. 不启用，只跑规则与向量',
-        '   B. 启用，只允许 DSH 会话外发（推荐）',
-        '4. 要不要创建每日自动增量任务？',
-        '   A. 要，每天 09:00',
-        '   B. 不要',
+        '第一步，先问我这三件事，一次问完，我按编号回答；能从上面状态确定的就不用重复问：',
+        '1. 这次消化哪些来源：只 DSH 会话，还是再加上 Outlook 邮件？',
+        '2. Outlook 从什么时候开始回填：只扫最近几天，还是给我一个开始日期？',
+        '   回填起点只能用本机命令行设置；每个文件夹每次同步只向历史推进一天，历史多的话要跑好几次增量。',
+        '3. 要不要建一个每日增量任务？要的话几点跑；不要就跳过。',
         '',
-        '回复示例：1A 2A 3B 4A。补充说明可以直接写在后面。确认后回复「开始」。',
+        '第二步，收到回答后按顺序做，并逐项回报：',
+        '1. 用 configure_sources 设好来源；Outlook 只能使用本机已授权的文件夹，你不能自己新增。',
+        '2. 需要模型时调用 configure_llm(enabled=true, allowed_sources=["dsh"])；模型可以在「本地记忆」面板里选，也可以先用 list_models 看 DSH 提供哪些，再用 configure_llm(model="provider/model") 固定。不要传 base URL 或密钥。',
+        '3. 调用 sync_now(include_outlook=...)：需要邮件就传 true，返回 busy 按 retry_after_ms 等一次再试。',
+        '4. 需要定时任务就用 schedule_create，提示词用下面这段「增量消化」原文。',
+        '5. 最后给我确认清单：来源、回填起点、台账/证据/向量数量、邮件新增、失败项；数字只写工具真实返回的，拿不到就说拿不到。',
         '',
-        '第二步：收到「开始」后，按顺序执行并逐项回报',
-        '1. 用 configure_sources 设置来源；Outlook 访问用 outlook_access=true，且只能使用本机已选定的文件夹。',
-        '2. 如果选了回填起点，不要假装你能改配置；按我的选择输出一条可复制的本机命令：',
-        '   只扫最近 3 天：& $python -I -S -B $pluginRuntime outlook select --folder "<精确文件夹路径>" --recent-only',
-        '   指定起点：& $python -I -S -B $pluginRuntime outlook select --folder "<精确文件夹路径>" --history-from "<ISO 时间>"',
-        '3. 需要 LLM 时，先调用 configure_llm(enabled=true, allowed_sources=["dsh"])；模型不用选，用的是 DSH 当前模型（' + (model || '未知') + '），不要传 provider/model。',
-        '4. 调用一次 sync_now(include_outlook=<是否需要邮件>)。如果返回 busy，按 retry_after_ms 等待后重试一次；仍然 busy 就停下说明。',
-        '5. 需要定时任务时，用 schedule_create 创建每日 09:00 的任务，prompt 使用下面这段「增量消化」原文。',
-        '6. 最后给确认清单：来源、Outlook 起点、台账/证据/向量数量、邮件新增、失败项。任何失败都如实说明，不要编造数字。',
-        '',
-        '增量消化指令（创建定时任务时原样使用）：',
+        '增量消化指令：',
         buildIncrementalPrompt(),
       ].join('\n');
     }
@@ -214,11 +203,25 @@ window.__ModuleLoader__.load({
       return h('div', { style: { ...S.banner, ...S.error } }, props.text);
     }
 
+    const FOLLOW = 'follow';
+
+    function routeKey(provider, model) {
+      return provider + '|' + model;
+    }
+
+    function splitRoute(key) {
+      if (!key || key === FOLLOW) return null;
+      const index = key.indexOf('|');
+      if (index <= 0 || index === key.length - 1) return null;
+      return { provider: key.slice(0, index), model: key.slice(index + 1) };
+    }
+
     function LlmForm(props) {
       const initial = props.initial;
       const [form, setForm] = useState(initial);
       const [busy, setBusy] = useState(false);
       const [message, setMessage] = useState('');
+      const catalog = props.catalog || { state: 'loading', providers: [] };
 
       useEffect(() => { setForm(initial); }, [initial]);
 
@@ -236,6 +239,7 @@ window.__ModuleLoader__.load({
             enabled: form.enabled,
             allowed_sources: form.allowDsh ? ['dsh'] : [],
             threshold: Number(form.threshold),
+            model: splitRoute(form.modelKey),
           });
           setMessage('已保存。');
         } catch (error) {
@@ -245,13 +249,46 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const groups = catalog.providers || [];
+      const known = groups.some(provider => (provider.models || [])
+        .some(model => routeKey(provider.id, model.id) === form.modelKey));
+      const orphan = form.modelKey !== FOLLOW && !known;
+      const catalogHint = catalog.state === 'error'
+        ? '模型目录读取失败（' + (catalog.error || 'unknown') + '）；仍然可以保存「跟随 DSH」。'
+        : catalog.available === false
+          ? '当前宿主没有可读的模型目录（' + (catalog.error || 'no_llm_service') + '）：消化会如实降级，规则与本地向量照常。'
+          : '选「跟随」不写 pin，DSH 换模型后下一次消化立刻生效；选具体模型就固定用它。';
+
       return h('div', { style: S.form },
-        h('div', { style: S.modelRow },
-          h('span', { style: S.label }, '模型（跟随 DSH，不单独配置）'),
-          h('span', { style: S.modelValue }, form.modelLabel || 'DSH 暂未提供可用模型'),
-          h('span', { style: S.hint }, form.bridgeAvailable
-            ? '每次调用都读 DSH 当前的模型选择；换模型只改 DSH 设置。'
-            : '当前宿主没有接入模型（' + (form.bridgeReason || 'no_bridge') + '）：启用后消化会如实降级，规则与本地向量照常。')),
+        h('div', { style: S.field },
+          h('span', { style: S.label }, '消化模型（选项来自 DSH 的模型目录）'),
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+            h('select', {
+              style: { ...S.input, flex: '1 1 260px', cursor: 'pointer' },
+              value: form.modelKey,
+              onChange: event => set('modelKey', event.target.value),
+            },
+              h('option', { value: FOLLOW },
+                '跟随 DSH 当前模型' + (form.defaultLabel ? '（' + form.defaultLabel + '）' : '')),
+              groups.map(provider => h('optgroup', {
+                key: provider.id,
+                label: provider.name && provider.name !== provider.id
+                  ? provider.name + '（' + provider.id + '）' : provider.id,
+              },
+                (provider.models || []).map(model => h('option', {
+                  key: routeKey(provider.id, model.id), value: routeKey(provider.id, model.id),
+                }, model.name && model.name !== model.id
+                  ? model.name + '（' + model.id + '）' : model.id)),
+                provider.error ? h('option', { value: '', disabled: true },
+                  '这个 provider 的目录读不到（' + provider.error + '）') : null)),
+              orphan ? h('option', { value: form.modelKey },
+                (form.modelLabel || form.modelKey) + '（不在当前列表）') : null),
+            h('button', {
+              style: { ...S.button, opacity: catalog.state === 'loading' ? .6 : 1 },
+              disabled: catalog.state === 'loading',
+              onClick: props.onRefreshModels,
+            }, catalog.state === 'loading' ? '读取中…' : '刷新列表')),
+          h('span', { style: S.hint }, catalogHint)),
 
         h('label', { style: { ...S.check, margin: '14px 0' } },
           h('input', {
@@ -292,7 +329,31 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = useState(true);
       const [digestBusy, setDigestBusy] = useState('');
       const [notice, setNotice] = useState('');
+      const [catalog, setCatalog] = useState({ state: 'loading', providers: [], available: true, error: '' });
       const digestGuard = useRef('');
+
+      const loadCatalog = useCallback(async refreshNow => {
+        if (typeof api.models !== 'function') {
+          setCatalog({ state: 'error', providers: [], available: false, error: 'unsupported' });
+          return;
+        }
+        setCatalog(current => ({ ...current, state: 'loading', error: '' }));
+        try {
+          const snapshot = await api.models(refreshNow ? { refresh: true } : undefined);
+          setCatalog({
+            state: 'ready',
+            providers: Array.isArray(snapshot.providers) ? snapshot.providers : [],
+            available: snapshot.available !== false,
+            error: snapshot.reason || '',
+            selection: snapshot.selection || null,
+          });
+        } catch (reason) {
+          setCatalog({
+            state: 'error', providers: [], available: false,
+            error: reason && reason.message ? reason.message : 'unavailable',
+          });
+        }
+      }, [api]);
 
       const refresh = useCallback(async () => {
         setLoading(true);
@@ -304,7 +365,8 @@ window.__ModuleLoader__.load({
         } finally {
           setLoading(false);
         }
-      }, [api]);
+        await loadCatalog(false);
+      }, [api, loadCatalog]);
 
       useEffect(() => { refresh(); }, [refresh]);
 
@@ -333,19 +395,21 @@ window.__ModuleLoader__.load({
       const llm = status && status.llm ? status.llm : {
         enabled: false, allowed_sources: [], threshold: 0,
         model: { provider: '', model: '', label: '', source: 'dsh' },
+        default: { provider: '', model: '', label: '' },
         bridge: { available: false, reason: 'not_injected' },
       };
       const model = llm.model || {};
-      const bridge = llm.bridge || {};
+      const fallback = llm.default || {};
       const initial = useMemo(() => ({
         enabled: Boolean(llm.enabled),
         allowDsh: Array.isArray(llm.allowed_sources) && llm.allowed_sources.indexOf('dsh') >= 0,
         threshold: String(typeof llm.threshold === 'number' ? llm.threshold : 0),
+        modelKey: model.source === 'configured' && model.provider && model.model
+          ? routeKey(model.provider, model.model) : FOLLOW,
         modelLabel: model.label || '',
-        bridgeAvailable: Boolean(bridge.available),
-        bridgeReason: bridge.reason || '',
+        defaultLabel: fallback.label || '',
       }), [llm.enabled, JSON.stringify(llm.allowed_sources), llm.threshold,
-        model.label, bridge.available, bridge.reason]);
+        model.provider, model.model, model.label, model.source, fallback.label]);
 
       if (loading && !status) {
         return h('div', { style: S.page }, h('div', { style: S.wrap },
@@ -380,7 +444,7 @@ window.__ModuleLoader__.load({
                 label: '邮件授权', value: status && status.outlook && status.outlook.enabled ? '已授权' : '未授权',
                 hint: status && status.outlook && status.outlook.enabled
                   ? status.outlook.folders + ' 个文件夹'
-                  : '本机 outlook select 后才能同步',
+                  : '需先在本机授权文件夹',
               }),
               h(Card, {
                 label: '待裁决冲突', value: status ? status.conflicts : '—',
@@ -395,8 +459,12 @@ window.__ModuleLoader__.load({
           h('section', { style: S.section },
             h('div', { style: S.sectionHead },
               h('h2', { style: S.h2 }, 'LLM 消化'),
-              h('span', { style: S.hint }, '模型跟 DSH 走；关闭时只跑规则与本地向量')),
-            status ? h(LlmForm, { initial, onSave: saveLlm }) : null),
+              h('span', { style: S.hint }, '模型来自 DSH 目录；关闭时只跑规则与本地向量')),
+            status ? h(LlmForm, {
+              initial, catalog,
+              onRefreshModels: () => loadCatalog(true),
+              onSave: saveLlm,
+            }) : null),
 
           h('section', { style: S.section },
             h('div', { style: S.sectionHead },
@@ -414,7 +482,7 @@ window.__ModuleLoader__.load({
                 onClick: () => start('incremental'),
               }, digestBusy === 'incremental' ? '正在打开…' : '增量消化')),
             h('p', { style: S.note },
-              '初始化 = 访谈：先问来源、Outlook 起点、是否启用 LLM、是否建每日任务，你回复编号后再执行一次完整消化。'
+              '初始化 = 访谈：先问你这次消化哪些来源、Outlook 从哪开始回填、要不要建每日任务，收到回答后跑一次完整消化。'
               + '增量 = 执行：不提问，直接 sync_now(include_outlook=true) 并只回报统计；这段指令也可以直接用作定时任务的 prompt。'),
             h('p', { style: S.note },
               '两个按钮都只是把指令填进新对话的输入框，不会替你发送；发送前可以改。')),
@@ -469,6 +537,7 @@ window.__ModuleLoader__.load({
 
         const api = {
           status: () => call({ action: 'status' }),
+          models: options => call({ action: 'models', ...options && options.refresh ? { refresh: true } : {} }),
           saveLlm: async payload => {
             const result = await call({ action: 'saveLlm', payload });
             return result.llm;

@@ -16,7 +16,7 @@ const filename = path.join(__dirname, 'client.cjs');
 const code = fs.readFileSync(filename, 'utf8');
 
 const status = {
-  ok: true, version: '0.1.24', home: 'C:/tmp/aimem', db: true,
+  ok: true, version: '0.1.25', home: 'C:/tmp/aimem', db: true,
   memories: { active: 20, candidate: 4 }, active: 20, candidates: 4, evidence: 571,
   embedded_active: 20, embedding_model: 'bge', conflicts: 2,
   last_success_at: '2026-12-10T10:57:09+00:00', last_attempt_at: null, last_error: null,
@@ -28,8 +28,30 @@ const status = {
       provider: 'deepseek-account', model: 'deepseek-flash',
       label: 'deepseek-account / deepseek-flash', source: 'dsh',
     },
+    default: {
+      provider: 'deepseek-account', model: 'deepseek-flash',
+      label: 'deepseek-account / deepseek-flash',
+    },
     bridge: { available: true, reason: '' },
   },
+};
+
+const catalog = {
+  available: true,
+  selection: { provider: 'deepseek-account', model: 'deepseek-flash' },
+  providers: [
+    {
+      id: 'deepseek-account', name: 'DeepSeek Account',
+      models: [
+        { id: 'deepseek-flash', name: 'DeepSeek Flash' },
+        { id: 'deepseek-reasoner', name: 'DeepSeek Reasoner' },
+      ],
+    },
+    {
+      id: 'zai-coding-cn', name: 'ZAI Coding',
+      models: [{ id: 'glm-5.3', name: 'GLM 5.3' }],
+    },
+  ],
 };
 
 function fakeReact() {
@@ -63,7 +85,11 @@ function fakeContext(overrides = {}) {
   const sources = [];
   const registrations = [];
   const starts = [];
-  let rpc = async () => ({ ok: true, value: { ok: true, result: status } });
+  let rpc = async (_scope, _endpoint, payload) => {
+    const action = payload && payload.args && payload.args.request && payload.args.request.action;
+    if (action === 'models') return { ok: true, value: { ok: true, result: catalog } };
+    return { ok: true, value: { ok: true, result: status } };
+  };
   const ctx = {
     effect(fn) { return fn(); },
     inputTriggers: { registerSource(source) { sources.push(source); return () => {}; } },
@@ -154,23 +180,44 @@ test('digest entries open a new session with the prompt and never submit', async
   plugin.apply(ctx);
   const main = registrations.find(entry => entry.options.name === 'main');
   const { api } = main.options.inject();
-  await api.startDigest('initialize', status);
-  await api.startDigest('incremental', status);
+  const snapshot = { ...status, last_success_at: null };
+  await api.startDigest('initialize', snapshot);
+  await api.startDigest('incremental', snapshot);
   assert.equal(starts.length, 2);
   assert.equal(starts[0][1].whenDraftExists, 'replace');
-  assert.match(starts[0][1].prompt, /初始化消化/);
-  assert.match(starts[0][1].prompt, /回复示例/);
-  assert.match(starts[1][1].prompt, /增量消化/);
-  assert.match(starts[1][1].prompt, /sync_now\(include_outlook=true\)/);
+  const init = starts[0][1].prompt;
+  const incr = starts[1][1].prompt;
+  assert.match(init, /第一次消化/);
+  assert.match(init, /sync_now/);
+  assert.match(incr, /增量消化/);
+  assert.match(incr, /sync_now\(include_outlook=true\)/);
+  for (const prompt of [init, incr]) {
+    assert.doesNotMatch(prompt, /CAC/, 'no customer name');
+    assert.doesNotMatch(prompt, /20\d\d-\d\d-\d\d/, 'no hard-coded date');
+    assert.doesNotMatch(prompt, /09:00/, 'no hard-coded schedule time');
+    assert.doesNotMatch(prompt, /\$python/, 'no invented shell command');
+    assert.doesNotMatch(prompt, /A\. /, 'no lettered questionnaire');
+  }
 });
 
-test('panel renders status, saves the LLM form and opens the initialize draft', async () => {
+test('panel lists the DSH catalog and saves follow or a pinned model', async () => {
   const { plugin } = loadPlugin(React);
   const { ctx, registrations, starts, setRpc } = fakeContext();
   plugin.apply(ctx);
   const main = registrations.find(entry => entry.options.name === 'main');
   const { api } = main.options.inject();
-  assert.equal((await api.status()).active, 20);
+  const sent = [];
+  const saves = [];
+  setRpc(async (_scope, _endpoint, payload) => {
+    const request = payload.args.request;
+    sent.push(request);
+    if (request.action === 'models') return { ok: true, value: { ok: true, result: catalog } };
+    if (request.action === 'saveLlm') {
+      saves.push(request.payload);
+      return { ok: true, value: { ok: true, result: { llm: { ...status.llm, ...request.payload } } } };
+    }
+    return { ok: true, value: { ok: true, result: status } };
+  });
 
   let tree;
   await act(async () => {
@@ -182,35 +229,55 @@ test('panel renders status, saves the LLM form and opens the initialize draft', 
   assert.match(text, /571/);
   assert.match(text, /初始化消化/);
   assert.match(text, /增量消化/);
+  assert.match(text, /跟随 DSH 当前模型（deepseek-account \/ deepseek-flash）/);
+
+  const select = tree.root.findByType('select');
+  assert.equal(select.props.value, 'follow', 'the unset pin follows the DSH selection');
+  const optionValues = tree.root.findAllByType('option').map(option => String(option.props.value));
+  for (const value of ['follow', 'deepseek-account|deepseek-flash', 'deepseek-account|deepseek-reasoner',
+    'zai-coding-cn|glm-5.3']) {
+    assert.ok(optionValues.includes(value), 'catalog option ' + value);
+  }
+
+  const refresh = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('刷新列表'));
+  assert.ok(refresh, 'catalog refresh button');
+  await act(async () => { await refresh.props.onClick(); });
+  assert.ok(sent.some(request => request.action === 'models' && request.refresh === true),
+    'refresh asks the harness for a fresh catalog');
 
   const buttons = tree.root.findAllByType('button');
   const init = buttons.find(button => JSON.stringify(button.props.children).includes('初始化消化'));
   assert.ok(init, 'initialize button');
   await act(async () => { await init.props.onClick(); });
   assert.equal(starts.length, 1);
-  assert.match(starts[0][1].prompt, /初始化消化/);
+  assert.match(starts[0][1].prompt, /第一次消化/);
 
-  assert.match(text, /deepseek-account \/ deepseek-flash/, 'panel shows the DSH model read-only');
   assert.equal(tree.root.findAllByType('input').filter(input => input.props.list).length, 0,
     'no provider or model datalist inputs remain');
+  assert.equal(tree.root.findAllByType('input').filter(input => input.props.type === 'password').length, 0,
+    'no secret input exists');
   const checkboxes = tree.root.findAllByType('input').filter(input => input.props.type === 'checkbox');
   assert.equal(checkboxes.length, 2, 'only enabled and DSH-only remain');
   await act(async () => {
     checkboxes[0].props.onChange({ target: { checked: true } });
     checkboxes[1].props.onChange({ target: { checked: true } });
   });
-  let saved;
-  setRpc(async (_scope, _endpoint, payload) => {
-    saved = payload.args.request.payload;
-    return { ok: true, value: { ok: true, result: { llm: { ...status.llm, ...saved } } } };
-  });
-  const save = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('保存配置'));
+  let save = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('保存配置'));
   assert.ok(save, 'save button');
   await act(async () => { await save.props.onClick(); });
-  assert.deepEqual(Object.keys(saved).sort(), ['allowed_sources', 'enabled', 'threshold']);
-  assert.equal(saved.enabled, true);
-  assert.deepEqual(Array.from(saved.allowed_sources), ['dsh']);
-  setRpc(async () => ({ ok: true, value: { ok: true, result: status } }));
+  assert.deepEqual(Object.keys(saves[0]).sort(), ['allowed_sources', 'enabled', 'model', 'threshold']);
+  assert.equal(saves[0].model, null, 'following DSH clears any pin');
+  assert.equal(saves[0].enabled, true);
+  assert.deepEqual(Array.from(saves[0].allowed_sources), ['dsh']);
+
+  await act(async () => {
+    tree.root.findByType('select').props.onChange({ target: { value: 'zai-coding-cn|glm-5.3' } });
+  });
+  save = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('保存配置'));
+  await act(async () => { await save.props.onClick(); });
+  assert.deepEqual(JSON.parse(JSON.stringify(saves[1].model)),
+    { provider: 'zai-coding-cn', model: 'glm-5.3' },
+    'an explicit pick is saved as a provider/model pin');
   console.log('client panel: ok');
 });
 
@@ -226,6 +293,7 @@ test('an empty allowlist renders unchecked and saves the empty list', async () =
   let saved;
   const api = {
     status: async () => empty,
+    models: async () => catalog,
     saveLlm: async payload => { saved = payload; return { ...empty.llm, ...payload }; },
     startDigest: async () => ({ message: '' }),
   };
@@ -241,7 +309,7 @@ test('an empty allowlist renders unchecked and saves the empty list', async () =
   assert.deepEqual(Array.from(saved.allowed_sources), []);
 });
 
-test('a host without the model bridge says so instead of asking for a key', async () => {
+test('a host without a model service says so instead of asking for a key', async () => {
   const { plugin } = loadPlugin(React);
   const { ctx, registrations } = fakeContext();
   plugin.apply(ctx);
@@ -251,11 +319,13 @@ test('a host without the model bridge says so instead of asking for a key', asyn
     llm: {
       ...status.llm,
       model: { provider: '', model: '', label: '', source: 'dsh' },
+      default: { provider: '', model: '', label: '' },
       bridge: { available: false, reason: 'not_injected' },
     },
   };
   const api = {
     status: async () => degraded,
+    models: async () => ({ available: false, reason: 'no_llm_service', providers: [], selection: null }),
     saveLlm: async payload => payload,
     startDigest: async () => ({ message: '' }),
   };
@@ -264,8 +334,43 @@ test('a host without the model bridge says so instead of asking for a key', asyn
     tree = TestRenderer.create(React.createElement(main.component, { api }));
   });
   const text = JSON.stringify(tree.toJSON());
-  assert.match(text, /DSH 暂未提供可用模型/);
-  assert.match(text, /not_injected/);
+  assert.match(text, /当前宿主没有可读的模型目录（no_llm_service）/);
+  assert.match(text, /跟随 DSH 当前模型/);
   assert.equal(tree.root.findAllByType('input').filter(input => input.props.type === 'password').length, 0,
     'no secret input exists');
+});
+
+test('a pin missing from the catalog stays visible and selectable', async () => {
+  const { plugin } = loadPlugin(React);
+  const { ctx, registrations } = fakeContext();
+  plugin.apply(ctx);
+  const main = registrations.find(entry => entry.options.name === 'main');
+  const pinned = {
+    ...status,
+    llm: {
+      ...status.llm,
+      enabled: true,
+      model: {
+        provider: 'openrouter', model: 'deepseek/deepseek-chat',
+        label: 'openrouter / deepseek/deepseek-chat', source: 'configured',
+      },
+    },
+  };
+  const api = {
+    status: async () => pinned,
+    models: async () => catalog,
+    saveLlm: async payload => payload,
+    startDigest: async () => ({ message: '' }),
+  };
+  let tree;
+  await act(async () => {
+    tree = TestRenderer.create(React.createElement(main.component, { api }));
+  });
+  const select = tree.root.findByType('select');
+  assert.equal(select.props.value, 'openrouter|deepseek/deepseek-chat');
+  const choices = tree.root.findAllByType('option')
+    .map(option => [String(option.props.value), JSON.stringify(option.props.children)]);
+  const orphan = choices.find(([value]) => value === 'openrouter|deepseek/deepseek-chat');
+  assert.ok(orphan, 'the pinned route keeps its option');
+  assert.match(orphan[1], /不在当前列表/);
 });

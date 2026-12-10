@@ -832,6 +832,9 @@ class AdminConfigTest(unittest.TestCase):
                     ({"enabled": "yes"}, "invalid_request"),
                     ({"enabled": True, "provider": "deepseek-account"}, "invalid_request"),
                     ({"enabled": True, "model": "deepseek-flash"}, "invalid_request"),
+                    ({"enabled": True, "model": {"provider": "", "model": "deepseek-flash"}}, "invalid_request"),
+                    ({"enabled": True, "model": {"provider": "deepseek-account"}}, "invalid_request"),
+                    ({"enabled": True, "model": {"provider": "a b", "model": "deepseek-flash"}}, "invalid_request"),
                     ({"enabled": True, "base_url": "https://example.test/v1"}, "invalid_request"),
                     ({"enabled": True, "api_key": "sk-test-secret"}, "invalid_request"),
                 ]
@@ -844,7 +847,7 @@ class AdminConfigTest(unittest.TestCase):
                 })
                 self.assertTrue(saved["ok"])
                 self.assertEqual(sorted(saved["llm"]),
-                                 ["allowed_sources", "bridge", "enabled", "model", "threshold"])
+                                 ["allowed_sources", "bridge", "default", "enabled", "model", "threshold"])
                 self.assertEqual(saved["llm"]["model"]["source"], "dsh")
                 cfg = Config.load()
                 self.assertEqual(cfg.llm["allowed_sources"], ["dsh"])
@@ -863,7 +866,7 @@ class AdminConfigTest(unittest.TestCase):
                 self.assertFalse(status["llm"]["bridge"]["available"])
                 self.assertNotIn("sk-test-secret", json.dumps(status, ensure_ascii=False))
 
-    def test_set_llm_clears_legacy_model_fields(self):
+    def test_set_llm_clears_endpoints_but_keeps_a_route_pin(self):
         from contextlib import nullcontext
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -879,10 +882,60 @@ class AdminConfigTest(unittest.TestCase):
                     mock.patch.object(plugin_runtime, "writer_lock", lambda path: nullcontext()):
                 saved = plugin_runtime.admin_set_llm({"enabled": False})
             self.assertTrue(saved["ok"])
+            self.assertEqual(saved["llm"]["model"]["source"], "configured")
             raw = json.loads((home / "config.json").read_text(encoding="utf-8"))
-            self.assertEqual(set(raw["llm"]), {"enabled", "allowed_sources", "extract_kg"})
+            self.assertEqual(set(raw["llm"]),
+                             {"enabled", "allowed_sources", "extract_kg", "provider", "model"})
             self.assertEqual(raw["llm"]["extract_kg"], {"enabled": True})
+            self.assertNotIn("base_url", raw["llm"])
+            self.assertNotIn("api_key", raw["llm"])
             self.assertFalse(raw["llm"]["enabled"])
+            with mock.patch.dict(os.environ, {"AIMEM_HOME": tmp, "DSH_HOME": tmp}), \
+                    mock.patch.object(plugin_runtime, "writer_lock", lambda path: nullcontext()):
+                cleared = plugin_runtime.admin_set_llm({"enabled": False, "model": None})
+            self.assertEqual(cleared["llm"]["model"]["source"], "dsh")
+            raw = json.loads((home / "config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("provider", raw["llm"])
+            self.assertNotIn("model", raw["llm"])
+
+    def test_set_llm_pins_a_catalog_route(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"AIMEM_HOME": tmp, "DSH_HOME": tmp}), \
+                    mock.patch.object(plugin_runtime, "writer_lock", lambda path: nullcontext()):
+                saved = plugin_runtime.admin_set_llm({
+                    "enabled": True,
+                    "model": {"provider": " deepseek-account ", "model": " deepseek-flash "},
+                })
+                status = plugin_runtime.admin_status()
+            self.assertTrue(saved["ok"])
+            self.assertEqual(saved["llm"]["model"], {
+                "provider": "deepseek-account", "model": "deepseek-flash",
+                "label": "deepseek-account / deepseek-flash", "source": "configured",
+            })
+            self.assertEqual(status["llm"]["model"]["source"], "configured")
+            raw = json.loads((Path(tmp) / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw["llm"]["provider"], "deepseek-account")
+            self.assertEqual(raw["llm"]["model"], "deepseek-flash")
+
+    def test_set_llm_drops_a_malformed_stored_pin(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            home.joinpath("config.json").write_text(json.dumps({
+                "llm": {"enabled": True, "provider": "bad provider", "model": "bad model"},
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AIMEM_HOME": tmp, "DSH_HOME": tmp}), \
+                    mock.patch.object(plugin_runtime, "writer_lock", lambda path: nullcontext()):
+                before = plugin_runtime.admin_status()
+                saved = plugin_runtime.admin_set_llm({"enabled": True})
+            self.assertEqual(before["llm"]["model"]["source"], "dsh")
+            self.assertEqual(saved["llm"]["model"]["source"], "dsh")
+            raw = json.loads((home / "config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("provider", raw["llm"])
+            self.assertNotIn("model", raw["llm"])
 
     def test_status_does_not_write_receipt(self):
         from aimem.db import connect, init_db
@@ -980,6 +1033,107 @@ class LlmBridgeTest(unittest.TestCase):
         self.assertEqual(seen["body"]["messages"], [{"role": "user", "content": "hello"}])
         self.assertEqual(seen["body"]["max_tokens"], 32)
         self.assertEqual(tag, "zai-coding-cn/glm-5.3")
+
+    def test_only_a_configured_pin_rides_on_the_request(self):
+        seen = []
+
+        class _Resp:
+            def __init__(self, payload):
+                self.data = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self.data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            seen.append(json.loads(request.data.decode("utf-8")))
+            return _Resp({"ok": True, "content": "[]",
+                          "model": {"provider": "deepseek-account", "model": "deepseek-flash"}})
+
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch("aimem.llm.urllib.request.urlopen", fake_urlopen):
+            self.llm.chat({}, [{"role": "user", "content": "x"}])
+            self.llm.chat({"provider": "zai-coding-cn", "model": "glm-5.3"},
+                          [{"role": "user", "content": "x"}])
+            tag = self.llm.model_tag({})
+        self.assertNotIn("model", seen[0], "follow mode lets the host resolve per call")
+        self.assertEqual(seen[1]["model"], {"provider": "zai-coding-cn", "model": "glm-5.3"})
+        self.assertEqual(tag, "deepseek-account/deepseek-flash")
+
+    def test_models_reads_the_host_catalog(self):
+        class _Resp:
+            def __init__(self, payload):
+                self.data = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self.data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            if not request.full_url.endswith("/models"):
+                raise AssertionError("unexpected url " + request.full_url)
+            return _Resp({"ok": True, "available": True,
+                          "providers": [{"id": "deepseek-account", "name": "DeepSeek",
+                                         "models": [{"id": "deepseek-flash", "name": "Flash"}]}],
+                          "selection": {"provider": "deepseek-account", "model": "deepseek-flash"}})
+
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch("aimem.llm.urllib.request.urlopen", fake_urlopen):
+            got = self.llm.bridge_models()
+        self.assertTrue(got["available"])
+        self.assertEqual(got["providers"][0]["models"][0]["id"], "deepseek-flash")
+        self.assertEqual(got["selection"]["provider"], "deepseek-account")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.llm.bridge_models(), {})
+
+    def test_invalid_config_pin_falls_back_to_the_harness_route(self):
+        with mock.patch.dict(os.environ, self.ENV):
+            ep = self.llm.resolve({"provider": "bad provider", "model": "bad model"})
+            tag = self.llm.model_tag({"provider": "bad provider", "model": "bad model"})
+        self.assertFalse(ep["pinned"])
+        self.assertEqual(ep["provider"], "deepseek-account")
+        self.assertEqual(ep["model"], "deepseek-flash")
+        self.assertEqual(tag, "deepseek-account/deepseek-flash")
+
+    def test_pinned_response_does_not_become_the_follow_route(self):
+        class _Resp:
+            def __init__(self, payload):
+                self.data = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self.data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            body = json.loads(request.data.decode("utf-8"))
+            assert body["model"] == {"provider": "zai-coding-cn", "model": "glm-5.3"}
+            return _Resp({"ok": True, "content": "[]", "model": body["model"]})
+
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch("aimem.llm.urllib.request.urlopen", fake_urlopen):
+            self.llm.chat({"provider": "zai-coding-cn", "model": "glm-5.3"},
+                          [{"role": "user", "content": "x"}])
+            follow = self.llm.resolve({})
+            tag = self.llm.model_tag({})
+        self.assertFalse(follow["pinned"])
+        self.assertEqual(follow["provider"], "deepseek-account")
+        self.assertEqual(follow["model"], "deepseek-flash")
+        self.assertEqual(tag, "deepseek-account/deepseek-flash")
 
     def test_bridge_errors_become_llm_errors(self):
         def fake_urlopen(request, timeout=None):

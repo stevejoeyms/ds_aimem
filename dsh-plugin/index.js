@@ -63,8 +63,9 @@ export function resolveBridge(env = process.env, dependency = '@deepseek-ai/dsh-
 }
 
 export async function apply(ctx) {
-  // Every model call is answered by the harness on the DSH-selected model; the
-  // runtime only receives a loopback endpoint plus this process's token.
+  // Every model call is answered by the harness: the pinned route when the owner
+  // pinned one, otherwise the DSH selection. The runtime only receives a loopback
+  // endpoint plus this process's token.
   const llm = createLlmBridge(ctx, {
     load: async () => import(pathToFileURL(resolveBridge(process.env, '@deepseek-ai/dsh-llm')).href),
   })
@@ -80,7 +81,8 @@ export async function apply(ctx) {
   const fiber = ctx.plugin(mcp, options())
   await fiber.await()
   const protocol = await import(pathToFileURL(resolveBridge(process.env, '@deepseek-ai/dsh-typert-protocol')).href)
-  await ctx.plugin(adminService(protocol, createAdminRunner(options))).await()
+  await ctx.plugin(adminService(protocol, createAdminRunner(options),
+    request => llm.catalog.read({ refresh: request?.refresh === true }))).await()
   // Re-read every assembly: a revoked or emptied snapshot stops injecting, and a
   // temporary instruction never lands here because it never enters the ledger.
   if (ctx.systemPrompt?.context) {

@@ -2,13 +2,18 @@ import { createServer } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 
 // The plugin host owns the model route: every aimem model call is answered by the
-// harness LLM service on the model DSH currently selects. The Python runtime only
-// receives this loopback endpoint and a per-process token, never a credential.
+// harness LLM service, either on a pinned provider/model from the harness catalog
+// or on the model DSH currently selects. The Python runtime only receives this
+// loopback endpoint and a per-process token, never a credential.
 
 const MAX_BODY = 4 * 1024 * 1024
 const MAX_CONCURRENCY = 6
 const CALL_TIMEOUT_MS = 180000
+const CATALOG_TTL_MS = 60000
+const CATALOG_TIMEOUT_MS = 5000
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
+const PROVIDER_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
+const MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$/
 
 /** One machine code the Python runtime can branch on. */
 class BridgeError extends Error {
@@ -29,6 +34,140 @@ export function describeSelection(ctx) {
     return { provider: selected.provider, model: selected.model }
   } catch {
     return undefined
+  }
+}
+
+/** One valid provider/model pin, or `undefined` when the request carries none. */
+export function readPin(payload) {
+  const raw = payload?.model
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new BridgeError('invalid_model')
+  const keys = Object.keys(raw)
+  if (keys.length !== 2 || !keys.includes('provider') || !keys.includes('model')) {
+    throw new BridgeError('invalid_model')
+  }
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  if (!PROVIDER_SHAPE.test(provider) || !MODEL_SHAPE.test(model)) throw new BridgeError('invalid_model')
+  return { provider, model }
+}
+
+const MAX_PROVIDERS = 40
+const MAX_MODELS = 500
+const MAX_CATALOG_ID = 200
+
+/**
+ * Reject a catalog entry the way the llm service would, without trusting it.
+ * A route the save and chat validators would refuse must never reach the
+ * dropdown, or the user's pick would fail after it looked valid.
+ */
+function catalogModel(model) {
+  if (!model || typeof model.id !== 'string' || !model.id || model.id.length > MAX_CATALOG_ID) return undefined
+  if (!MODEL_SHAPE.test(model.id)) return undefined
+  const name = typeof model.name === 'string' && model.name ? model.name.slice(0, 120) : model.id
+  const entry = { id: model.id, name }
+  if (typeof model.description === 'string' && model.description) {
+    entry.description = model.description.slice(0, 400)
+  }
+  const badge = model.badge
+  if (badge && typeof badge.text === 'string' && badge.text) {
+    entry.badge = {
+      text: badge.text.slice(0, 40),
+      ...typeof badge.tone === 'string' && badge.tone ? { tone: badge.tone } : {},
+    }
+  }
+  return entry
+}
+
+function withDeadline(promise, ms) {
+  let timer
+  const deadline = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new BridgeError('catalog_timeout')), ms)
+  })
+  return Promise.race([Promise.resolve(promise), deadline])
+    .finally(() => clearTimeout(timer))
+}
+
+/**
+ * Read the harness model catalog, cached for a short while.
+ * @param ctx - plugin context; `llm` is read per refresh so a restart heals itself.
+ * @param options.ttlMs - how long one snapshot stays fresh.
+ * @param options.timeoutMs - per-provider deadline; one slow provider must not hide the rest.
+ */
+export function createModelCatalog(ctx, options = {}) {
+  const ttl = Number.isFinite(options.ttlMs) ? options.ttlMs : CATALOG_TTL_MS
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : CATALOG_TIMEOUT_MS
+  let cached
+  let inflight
+  let inflightGeneration = -1
+  let generation = 0
+
+  async function load() {
+    const selection = describeSelection(ctx)
+    const llm = ctx.get('llm')
+    if (!llm || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') {
+      return { available: false, reason: 'no_llm_service', providers: [], selection: selection || null }
+    }
+    let providers
+    try {
+      providers = llm.listProviders()
+    } catch {
+      return { available: false, reason: 'catalog_unavailable', providers: [], selection: selection || null }
+    }
+    // One slow provider must not delay the rest: every catalog is read concurrently
+    // and each has its own deadline.
+    const entries = await Promise.all((Array.isArray(providers) ? providers : [])
+      .slice(0, MAX_PROVIDERS)
+      .map(async (provider) => {
+        const id = typeof provider?.id === 'string' ? provider.id : ''
+        // Same rule as the pin validators: an id that cannot be saved is not offered.
+        if (!id || id.length > 80 || !PROVIDER_SHAPE.test(id)) return undefined
+        const entry = {
+          id, name: typeof provider?.name === 'string' && provider.name ? provider.name.slice(0, 120) : id,
+          models: [],
+        }
+        try {
+          const models = await withDeadline(llm.listModels(id), timeoutMs)
+          entry.models = (Array.isArray(models) ? models : [])
+            .slice(0, MAX_MODELS).map(catalogModel).filter(Boolean)
+        } catch (error) {
+          entry.error = error instanceof BridgeError ? error.code : 'unavailable'
+        }
+        return entry
+      }))
+    return {
+      available: true, providers: entries.filter(Boolean),
+      selection: selection || null, fetchedAt: Date.now(),
+    }
+  }
+
+  return {
+    /**
+     * @param refresh - drop the cached snapshot first (the panel refresh button).
+     * @returns the catalog; never rejects.
+     */
+    async read({ refresh = false } = {}) {
+      if (refresh) {
+        // A refresh supersedes an in-flight read: the old result must neither be
+        // returned nor re-cached, or the button would show the pre-refresh list.
+        generation += 1
+        cached = undefined
+      }
+      if (cached && Date.now() - cached.at < ttl) return cached.value
+      const current = generation
+      if (inflight && inflightGeneration === current) return inflight
+      inflightGeneration = current
+      inflight = load()
+        .catch(() => ({ available: false, reason: 'catalog_unavailable', providers: [], selection: null }))
+        .then(value => {
+          if (current === generation) cached = { at: Date.now(), value }
+          return value
+        })
+        .finally(() => {
+          if (current === generation && inflightGeneration === current) inflight = undefined
+        })
+      return inflight
+    },
   }
 }
 
@@ -76,6 +215,7 @@ function readBody(request) {
 export function createLlmBridge(ctx, options = {}) {
   const token = randomBytes(32).toString('hex')
   const lifetime = new AbortController()
+  const catalog = createModelCatalog(ctx, options.catalog || {})
   let active = 0
   let closed = false
 
@@ -97,7 +237,7 @@ export function createLlmBridge(ctx, options = {}) {
     if (turns.length === 0) throw new BridgeError('empty_request')
     const llm = ctx.get('llm')
     if (!llm || typeof llm.prepareCall !== 'function') throw new BridgeError('no_llm_service')
-    const route = describeSelection(ctx)
+    const route = readPin(payload) || describeSelection(ctx)
     if (!route) throw new BridgeError('no_model_selected')
 
     const { createUserMessage, BlockAssembler } = await harness()
@@ -145,6 +285,11 @@ export function createLlmBridge(ctx, options = {}) {
       return reply(200, route
         ? { ok: true, available: true, model: route }
         : { ok: true, available: false, reason: 'no_model_selected' })
+    }
+    if (request.method === 'GET' && path === '/models') {
+      const query = new URLSearchParams((request.url || '').split('?')[1] || '')
+      const snapshot = await catalog.read({ refresh: query.get('refresh') === '1' })
+      return reply(200, { ok: true, ...snapshot })
     }
     if (request.method !== 'POST' || path !== '/chat') return reply(404, { ok: false, error: 'not_found' })
     if (active >= MAX_CONCURRENCY) return reply(429, { ok: false, error: 'busy' })
@@ -195,6 +340,8 @@ export function createLlmBridge(ctx, options = {}) {
         ...route ? { AIMEM_LLM_PROVIDER: route.provider, AIMEM_LLM_MODEL: route.model } : {},
       }
     },
+    /** The harness catalog, shared with the owner-only admin surface. */
+    catalog,
     close() {
       if (closed) return
       closed = true

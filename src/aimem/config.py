@@ -1,8 +1,9 @@
 """配置：默认 ~/.aimem，AIMEM_HOME 可覆盖；config.json 简单可读。
 
-LLM 不单独配置：模型跟 DSH 的当前选择走，插件用宿主 ctx.llm 调用，aimem 只
-保存“要不要消化 / 允许哪些来源外发 / 晋级阈值”这类偏好。aimem.config.llm 里不再
-有 provider / model / base_url / api_key（旧配置里的这几个键会被清除）。
+LLM 模型来自 DSH 的模型目录：llm.provider / llm.model 是可选的 pin（两个都有才
+生效），不写就跟随 DSH 当前选择。插件用宿主 ctx.llm 调用，aimem 只保存“要不要
+消化 / 允许哪些来源外发 / 晋级阈值”这类偏好；base_url / api_key 永不允许，旧配置
+里的这两个键会被清除。
 """
 from __future__ import annotations
 
@@ -68,7 +69,7 @@ class Config:
             "enabled": True,
             "exclude_sources": ["email_outlook", "generic_xlsx"],
         },
-        # 实体/关系抽取（封闭本体）。模型同样跟 DSH 当前选择，不单独指定。
+        # 实体/关系抽取（封闭本体）。模型同样来自 DSH 目录，不单独指定端点。
         "extract_kg": {"enabled": True},
     })
     preferences: dict = field(default_factory=lambda: {

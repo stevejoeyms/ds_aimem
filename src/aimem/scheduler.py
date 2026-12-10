@@ -329,7 +329,7 @@ def _run_llm_pool(cfg, tasks: list) -> dict:
     """并发模型提取：调用在锁外并发，写库段持锁串行（SQLite 写安全）。
 
     每个任务两条线：用户中心事实（llm_extract）与实体/关系（kg_extract）。
-    模型由 DSH 当前选择决定，这里没有任何 per-call 覆盖。
+    模型由配置的 pin 或 DSH 当前选择决定，这里没有任何 per-call 覆盖。
     kg 失败只记账，不影响事实提取与规则管道。
     """
     import threading

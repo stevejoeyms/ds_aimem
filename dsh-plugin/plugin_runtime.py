@@ -7,6 +7,7 @@ warnings.filterwarnings("ignore", category=SyntaxWarning, message=r"invalid esca
 
 import json
 import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -877,19 +878,32 @@ def _admin_count(conn, sql: str, params: tuple = ()) -> int:
         return 0
 
 
+def _model_label(provider: str, model: str) -> str:
+    return "%s / %s" % (provider, model) if provider and model else (model or provider)
+
+
 def _digest_prefs(cfg) -> dict:
-    """Digest preferences plus the harness-selected model; never any credential."""
+    """Digest preferences plus the effective and the harness default route; never any credential."""
     from aimem.llm import bridge_status
     llm = cfg.llm or {}
     live = bridge_status()
-    provider = str(live.get("provider") or os.environ.get("AIMEM_LLM_PROVIDER") or "").strip()
-    model = str(live.get("model") or os.environ.get("AIMEM_LLM_MODEL") or "").strip()
-    label = "%s / %s" % (provider, model) if provider and model else (model or provider)
+    default_provider = str(live.get("provider") or os.environ.get("AIMEM_LLM_PROVIDER") or "").strip()
+    default_model = str(live.get("model") or os.environ.get("AIMEM_LLM_MODEL") or "").strip()
+    pinned_provider = str(llm.get("provider") or "").strip()
+    pinned_model = str(llm.get("model") or "").strip()
+    # A shape-invalid pin can never be sent; report it as follow-mode instead of lying.
+    pinned = bool(pinned_provider and pinned_model
+                  and PROVIDER_SHAPE.match(pinned_provider) and MODEL_SHAPE.match(pinned_model))
+    provider = pinned_provider if pinned else default_provider
+    model = pinned_model if pinned else default_model
     return {
         "enabled": llm.get("enabled") is True,
         "allowed_sources": [x for x in (llm.get("allowed_sources") or []) if isinstance(x, str)],
         "threshold": float(cfg.auto_promote_threshold or 0.0),
-        "model": {"provider": provider, "model": model, "label": label, "source": "dsh"},
+        "model": {"provider": provider, "model": model, "label": _model_label(provider, model),
+                  "source": "configured" if pinned else "dsh"},
+        "default": {"provider": default_provider, "model": default_model,
+                    "label": _model_label(default_provider, default_model)},
         "bridge": {"available": bool(live.get("available")),
                    "reason": str(live.get("reason") or ("" if live else "not_injected"))},
     }
@@ -901,7 +915,7 @@ def admin_status() -> dict:
     home = cfg.home
     db_path = Path(cfg.db_path)
     status: dict = {
-        "ok": True, "version": "0.1.24", "home": str(home), "db": db_path.is_file(),
+        "ok": True, "version": "0.1.25", "home": str(home), "db": db_path.is_file(),
         "memories": {}, "active": 0, "candidates": 0, "evidence": 0,
         "embedded_active": 0, "embedding_model": "", "conflicts": 0,
         "last_success_at": None, "last_attempt_at": None, "last_error": None,
@@ -984,12 +998,30 @@ def _write_config_data(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-ADMIN_LLM_FIELDS = ("enabled", "allowed_sources", "threshold")
-LEGACY_LLM_FIELDS = ("provider", "model", "base_url", "api_key")
+ADMIN_LLM_FIELDS = ("enabled", "allowed_sources", "threshold", "model")
+# Old direct-connect fields are never a pin: only a provider/model route name is.
+LEGACY_LLM_FIELDS = ("base_url", "api_key")
+PROVIDER_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+MODEL_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$")
+
+
+def _admin_pin(value):
+    """None clears the pin, a {provider, model} dict sets it, anything else is invalid."""
+    if value is None:
+        return True, None
+    if not isinstance(value, dict) or set(value) != {"provider", "model"}:
+        return False, None
+    provider, model = value.get("provider"), value.get("model")
+    if not isinstance(provider, str) or not isinstance(model, str):
+        return False, None
+    provider, model = provider.strip(), model.strip()
+    if not PROVIDER_SHAPE.match(provider) or not MODEL_SHAPE.match(model):
+        return False, None
+    return True, {"provider": provider, "model": model}
 
 
 def admin_set_llm(payload) -> dict:
-    """Patch only digest preferences; the model route always follows the harness."""
+    """Patch digest preferences and an optional catalog pin; never an endpoint or key."""
     if not isinstance(payload, dict) or not payload:
         return {"ok": False, "error": "invalid_request"}
     unknown = set(payload) - set(ADMIN_LLM_FIELDS)
@@ -998,6 +1030,10 @@ def admin_set_llm(payload) -> dict:
     enabled = payload.get("enabled")
     if not isinstance(enabled, bool):
         return {"ok": False, "error": "invalid_request", "field": "enabled"}
+    pin_given = "model" in payload
+    pin_ok, pin = _admin_pin(payload.get("model")) if pin_given else (True, None)
+    if not pin_ok:
+        return {"ok": False, "error": "invalid_request", "field": "model"}
     sources = payload.get("allowed_sources", None)
     if sources is not None:
         if not isinstance(sources, list) or len(sources) > 8:
@@ -1019,9 +1055,24 @@ def admin_set_llm(payload) -> dict:
         data = _read_config_data(path)
         llm = data.get("llm")
         llm = dict(llm) if isinstance(llm, dict) else {}
-        # The model is a harness setting now: drop any route or credential left here.
+        # An endpoint or key is never a valid aimem setting.
         for key in LEGACY_LLM_FIELDS:
             llm.pop(key, None)
+        if pin_given:
+            if pin is None:
+                llm.pop("provider", None)
+                llm.pop("model", None)
+            else:
+                llm["provider"] = pin["provider"]
+                llm["model"] = pin["model"]
+        else:
+            kept_provider = str(llm.get("provider") or "").strip()
+            kept_model = str(llm.get("model") or "").strip()
+            if not (kept_provider and kept_model
+                    and PROVIDER_SHAPE.match(kept_provider) and MODEL_SHAPE.match(kept_model)):
+                # A half or malformed pin can never route; drop it instead of keeping a lie.
+                llm.pop("provider", None)
+                llm.pop("model", None)
         kg = llm.get("extract_kg")
         if isinstance(kg, dict):
             llm["extract_kg"] = {k: v for k, v in kg.items() if k not in ("provider", "model")}
@@ -1087,25 +1138,50 @@ def create_server(api: LocalApi | None = None):
 
     @server.tool(name="configure_llm")
     def tool_configure_llm(enabled: bool, allowed_sources: list[str] | None = None,
-                           auto_promote_threshold: float | None = None) -> dict:
-        """Turn memory digestion on or off, choose which sources may be sent to the model, and set
-        the promotion threshold. Call only after the user explicitly chose this in the current
-        conversation; never turn it on by inference. There is no model parameter: digestion always
-        uses the model DSH currently selects and the harness makes the call, so no provider, base
-        URL, or key is ever configured or stored here. allowed_sources limits which collected
-        sources may be sent out; recommend ["dsh"] and never add email or generic xlsx. Omit
-        allowed_sources to keep the current list. auto_promote_threshold is 0..1; omit to keep the
-        current value."""
+                           auto_promote_threshold: float | None = None,
+                           model: str = "") -> dict:
+        """Turn memory digestion on or off, choose which sources may be sent to the model, set
+        the promotion threshold, and optionally pin the digest model. Call only after the user
+        explicitly chose this in the current conversation; never turn it on by inference.
+        model: "" keeps the current route, "dsh" follows the DSH selection, and
+        "provider/model" pins one route from the DSH catalog (see list_models). Never pass a base
+        URL or key: the harness makes the call and owns the credentials. allowed_sources limits
+        which collected sources may be sent out; recommend ["dsh"] and never add email or generic
+        xlsx. Omit allowed_sources to keep the current list. auto_promote_threshold is 0..1; omit
+        to keep the current value."""
         _record_mcp_activity()
         payload = {"enabled": enabled}
         if allowed_sources is not None:
             payload["allowed_sources"] = allowed_sources
         if auto_promote_threshold is not None:
             payload["threshold"] = auto_promote_threshold
+        route = (model or "").strip()
+        if route:
+            if route.lower() in ("dsh", "follow", "auto"):
+                payload["model"] = None
+            else:
+                provider, _, name = route.partition("/")
+                if not provider.strip() or not name.strip():
+                    return {"ok": False, "error": "invalid_model",
+                            "reason": 'use "provider/model" or "dsh"'}
+                payload["model"] = {"provider": provider.strip(), "model": name.strip()}
         try:
             return admin_set_llm(payload)
         except (OSError, RuntimeError) as exc:
             return {"ok": False, "error": type(exc).__name__}
+
+    @server.tool(name="list_models")
+    def tool_list_models() -> dict:
+        """List the provider/model routes the DSH configuration advertises, plus the currently
+        selected route. Read-only: it starts no model call, writes no configuration, and needs no
+        endpoint or key. Use it before configure_llm(model=...) when the user wants to choose a
+        digestion model."""
+        _record_mcp_activity()
+        from aimem.llm import bridge_models
+        try:
+            return bridge_models()
+        except Exception as exc:
+            return {"available": False, "reason": type(exc).__name__}
 
     @server.tool(name="sync_now")
     def tool_sync(include_outlook: bool = False) -> dict:

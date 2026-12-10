@@ -26,6 +26,8 @@ MARKER = "bridgepath913"
 TOKEN = "t" * 64
 PROVIDER = "deepseek-account"
 MODEL = "deepseek-flash"
+PIN_PROVIDER = "zai-coding-cn"
+PIN_MODEL = "glm-5.3"
 
 
 def _reply(system: str, body: str) -> str:
@@ -59,6 +61,15 @@ class Bridge(BaseHTTPRequestHandler):
         return self.headers.get("Authorization") == "Bearer " + TOKEN
 
     def do_GET(self):
+        if self.path.split("?")[0] == "/models":
+            if not self._authorized():
+                return self._send({"ok": False, "error": "unauthorized"})
+            return self._send({"ok": True, "available": True, "providers": [
+                {"id": PROVIDER, "name": "DeepSeek Account", "models": [
+                    {"id": MODEL, "name": "DeepSeek Flash"}]},
+                {"id": PIN_PROVIDER, "name": "ZAI Coding", "models": [
+                    {"id": PIN_MODEL, "name": "GLM"}]},
+            ], "selection": {"provider": PROVIDER, "model": MODEL}})
         if self.path != "/status":
             return self._send({"ok": False, "error": "not_found"})
         if not self._authorized():
@@ -75,10 +86,11 @@ class Bridge(BaseHTTPRequestHandler):
         system = next((m["content"] for m in messages if m.get("role") == "system"), "")
         body = next((m["content"] for m in reversed(messages)
                      if m.get("role") == "user"), "")
+        pinned = request.get("model") if isinstance(request.get("model"), dict) else None
         Bridge.calls.append({"system": "kg" if "实体与关系抽取器" in system else "facts",
-                             "max_tokens": request.get("max_tokens")})
+                             "max_tokens": request.get("max_tokens"), "model": pinned})
         self._send({"ok": True, "content": _reply(system, body),
-                    "model": {"provider": PROVIDER, "model": MODEL}})
+                    "model": pinned or {"provider": PROVIDER, "model": MODEL}})
 
     def log_message(self, *_args):
         pass
@@ -158,11 +170,36 @@ async def main(package: Path) -> None:
             assert replay["outcome"] == "no_change", replay
             assert len(Bridge.calls) == calls_after_first, "模型被重复调用"
 
+            catalog = await call("list_models")
+            assert catalog["available"] is True, catalog
+            assert {entry["id"] for entry in catalog["providers"]} == {PROVIDER, PIN_PROVIDER}, catalog
+
             status = await call("status")
             prefs = status["plugin"]["llm"]
             assert prefs["model"]["label"] == PROVIDER + " / " + MODEL, prefs
+            assert prefs["model"]["source"] == "dsh", prefs
             assert prefs["bridge"]["available"] is True, prefs
-            assert "provider" not in prefs, prefs
+
+            pinned = await call("configure_llm", enabled=True,
+                                model=PIN_PROVIDER + "/" + PIN_MODEL)
+            assert pinned["llm"]["model"]["source"] == "configured", pinned
+            assert pinned["llm"]["model"]["label"] == PIN_PROVIDER + " / " + PIN_MODEL, pinned
+
+            second_session = sessions / "demo" / "session-pinned"
+            second_session.mkdir(parents=True, exist_ok=True)
+            (second_session / "session.jsonl").write_text("\n".join(json.dumps(event, ensure_ascii=False)
+                for event in (
+                    {"type": "session", "cwd": "C:/demo/pinned"},
+                    {"type": "user/message", "time": 1795555566666,
+                     "data": {"id": "m2", "source": {"kind": "user"},
+                              "content": [{"type": "text",
+                                           "text": "Pinned run 演练：交付节奏以双周为单位，"
+                                                   "评审安排在每双周周三，客户不接受临时插单。"}]}},
+                )) + "\n", encoding="utf-8")
+            pinned_run = await sync()
+            assert pinned_run["status"] == "ok", pinned_run
+            assert any(entry["model"] == {"provider": PIN_PROVIDER, "model": PIN_MODEL}
+                       for entry in Bridge.calls), Bridge.calls
 
         conn = sqlite3.connect(str(home / "memory.db"))
         try:
@@ -170,14 +207,19 @@ async def main(package: Path) -> None:
                 "SELECT DISTINCT source_type FROM evidence WHERE source_type LIKE 'llm:%'")}
         finally:
             conn.close()
-        assert tags == {"llm:%s/%s" % (PROVIDER, MODEL)}, tags
+        assert tags == {"llm:%s/%s" % (PROVIDER, MODEL),
+                        "llm:%s/%s" % (PIN_PROVIDER, PIN_MODEL)}, tags
         raw = json.loads((home / "config.json").read_text(encoding="utf-8"))
-        assert set(raw["llm"]) <= {"enabled", "allowed_sources", "timeout_s"}, raw["llm"]
+        assert set(raw["llm"]) <= {"enabled", "allowed_sources", "timeout_s",
+                                   "provider", "model"}, raw["llm"]
+        assert raw["llm"]["provider"] == PIN_PROVIDER and raw["llm"]["model"] == PIN_MODEL, raw["llm"]
 
     server.shutdown()
     print(json.dumps({"bridge_calls": len(Bridge.calls),
                       "prompts": sorted({entry["system"] for entry in Bridge.calls}),
-                      "model_tag": tags.pop(), "kg_entities": 2, "kg_relations": 1,
+                      "model_tags": sorted(tags),
+                      "pinned_calls": sum(1 for entry in Bridge.calls if entry["model"]),
+                      "kg_entities": 2, "kg_relations": 1,
                       "replay_calls": 0, "config_llm_keys": sorted(raw["llm"])},
                      ensure_ascii=False))
 

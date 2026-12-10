@@ -48,7 +48,7 @@ def state_hash(cfg, body: str) -> str:
 def call(cfg, body: str):
     """模型调用（并发段）。返回 (model_tag, raw_output)；失败抛 LLMError。
 
-    模型由 DSH 当前选择决定，这里不做任何 per-call 覆盖。
+    模型由配置的 pin 或 DSH 当前选择决定，这里不做任何 per-call 覆盖。
     """
     from . import llm
     llm_cfg = cfg.llm or {}

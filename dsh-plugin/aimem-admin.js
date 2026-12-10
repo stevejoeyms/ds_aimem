@@ -3,6 +3,8 @@ import { spawn } from 'node:child_process'
 const MAX_REQUEST = 8192
 const MAX_RESPONSE = 512 * 1024
 const TIMEOUT_MS = 30000
+const PROVIDER_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
+const MODEL_SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$/
 const error = (code) => ({ ok: false, error: code })
 
 function authorized(peer, signal, lifetime) {
@@ -10,12 +12,22 @@ function authorized(peer, signal, lifetime) {
     && peer.signal?.aborted === false && signal?.aborted === false
 }
 
-// The model route belongs to the harness: a save carries digest preferences only.
+// A pin is a catalog route name only; endpoints and keys never enter the payload.
+function validPin(pin) {
+  if (pin === null) return true
+  if (!pin || typeof pin !== 'object' || Array.isArray(pin)) return false
+  const keys = Object.keys(pin)
+  if (keys.length !== 2 || !keys.includes('provider') || !keys.includes('model')) return false
+  return PROVIDER_SHAPE.test(pin.provider) && MODEL_SHAPE.test(pin.model)
+}
+
+// The model route belongs to the harness: a save carries preferences plus an optional pin.
 function validSave(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false
   const keys = Object.keys(payload)
-  if (keys.some(k => !['enabled', 'allowed_sources', 'threshold'].includes(k))) return false
+  if (keys.some(k => !['enabled', 'allowed_sources', 'threshold', 'model'].includes(k))) return false
   if (typeof payload.enabled !== 'boolean') return false
+  if (payload.model !== undefined && !validPin(payload.model)) return false
   if (payload.allowed_sources !== undefined) {
     const list = payload.allowed_sources
     if (!Array.isArray(list) || list.length > 8 || list.some(x => x !== 'dsh')) return false
@@ -27,7 +39,7 @@ function validSave(payload) {
   return true
 }
 
-export function createAdminHandler(run) {
+export function createAdminHandler(run, readModels) {
   const lifetime = new AbortController()
   let busy = false
   return {
@@ -38,6 +50,19 @@ export function createAdminHandler(run) {
       if (!request || typeof request !== 'object' || Array.isArray(request)) return error('invalid_request')
       if (Buffer.byteLength(JSON.stringify(request)) > MAX_REQUEST) return error('invalid_request')
       const { action } = request
+      if (action === 'models') {
+        // A catalog read is side-effect free: it never starts Python and never holds the busy gate.
+        if (Object.keys(request).some(key => key !== 'action' && key !== 'refresh')
+          || (request.refresh !== undefined && typeof request.refresh !== 'boolean')) return error('invalid_request')
+        if (typeof readModels !== 'function') return error('unsupported')
+        try {
+          const result = await readModels({ refresh: request.refresh === true })
+          if (!authorized(peer, signal, lifetime)) return error('forbidden')
+          return { ok: true, result }
+        } catch {
+          return error('operation_failed')
+        }
+      }
       if (action === 'status') {
         if (Object.keys(request).length !== 1) return error('invalid_request')
       } else if (action === 'saveLlm') {
@@ -106,8 +131,8 @@ export function createAdminRunner(launch) {
   })
 }
 
-export function adminService({ TypertRemoteService, Remote }, run) {
-  const handler = createAdminHandler(run)
+export function adminService({ TypertRemoteService, Remote }, run, readModels) {
+  const handler = createAdminHandler(run, readModels)
   const initializers = []
   class AimemAdmin extends TypertRemoteService {
     constructor(ctx) {

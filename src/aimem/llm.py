@@ -1,10 +1,11 @@
 """LLM 调用层（仅用于提取、查询扩展与初筛）：零第三方依赖。
 
-模型归属 DSH，aimem 不单独配置模型，也不保存任何端点或密钥：
+模型归属 DSH，aimem 只保存一个可选的 provider/model 路由名，绝无端点或密钥：
 1) 桥（首选）：DSH 插件在宿主进程里起一个 127.0.0.1 回环服务，用宿主自己的
-   ctx.llm 调当前选中的模型（provider/model 实时读 DSH 的模型选择）。子进程只拿到
-   本次启动的 URL 与随机 token（AIMEM_LLM_BRIDGE_URL / AIMEM_LLM_BRIDGE_TOKEN），
-   鉴权、路由、重试、配额全在 DSH 侧。
+   ctx.llm 调模型。配置里 pin 了 provider/model 就每次请求带上它；没 pin 就由宿主
+   实时读 DSH 的模型选择。子进程只拿到本次启动的 URL 与随机 token
+   （AIMEM_LLM_BRIDGE_URL / AIMEM_LLM_BRIDGE_TOKEN），鉴权、路由、重试、配额全在
+   DSH 侧。
 2) 直连（仅在无桥的 CLI/测试环境）：env AIMEM_LLM_BASE_URL / AIMEM_LLM_API_KEY /
    AIMEM_LLM_MODEL；或 env AIMEM_LLM_PROVIDER -> 读 DSH provider 注册表取地址与
    apiKeyEnv（~/.dsh 的 yml + .credentials.yaml），key 只在内存中使用。
@@ -25,11 +26,24 @@ class LLMError(Exception):
 
 
 _CACHE: dict = {}
+# 最近一次“跟随模式”桥响应用的真实模型（比进程启动时的 env 更准）。
+_LIVE: dict = {"provider": "", "model": ""}
+# 路由名必须同时满足桥与配置写入端的形状，否则不当作 pin（避免静默降级）。
+_ROUTE_PROVIDER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+_ROUTE_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}$")
 FENCE = chr(96) * 3
+
+
+def valid_route(provider, model) -> bool:
+    """两个非空字符串且形状合法，才是一个能下发的 provider/model pin。"""
+    if not isinstance(provider, str) or not isinstance(model, str):
+        return False
+    return bool(_ROUTE_PROVIDER.match(provider.strip())) and bool(_ROUTE_MODEL.match(model.strip()))
 
 
 def clear_cache() -> None:
     _CACHE.clear()
+    _LIVE["provider"] = _LIVE["model"] = ""
 
 
 def _dsh_home() -> Path:
@@ -53,13 +67,16 @@ def _bridge(env=None) -> dict:
 
 def _bridge_chat(ep: dict, messages: list, *, max_tokens: int,
                  temperature: float, timeout_s: int) -> str:
-    """把一次补全转给宿主桥；宿主用 DSH 当前模型作答。"""
+    """把一次补全转给宿主桥；有 pin 用 pin，否则宿主用当前 DSH 模型作答。"""
     payload = {
         "messages": [{"role": str(m.get("role") or "user"),
                       "content": str(m.get("content") or "")} for m in messages],
         "max_tokens": int(max_tokens),
         "temperature": float(temperature),
     }
+    # 只有配置里的 pin 才随请求下发；跟随模式不带，DSH 中途换模型下一次就生效。
+    if ep.get("pinned") and ep.get("provider") and ep.get("model"):
+        payload["model"] = {"provider": ep["provider"], "model": ep["model"]}
     req = urllib.request.Request(
         ep["base_url"] + "/chat",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -80,6 +97,12 @@ def _bridge_chat(ep: dict, messages: list, *, max_tokens: int,
             ep["provider"] = str(actual["provider"])
         if actual.get("model"):
             ep["model"] = str(actual["model"])
+        # A pinned answer must not become the fallback route for later follow-mode calls.
+        if not ep.get("pinned"):
+            if actual.get("provider"):
+                _LIVE["provider"] = str(actual["provider"])
+            if actual.get("model"):
+                _LIVE["model"] = str(actual["model"])
     return str(data.get("content") or "")
 
 
@@ -168,8 +191,10 @@ def _dsh_credentials() -> dict:
 def resolve(llm_cfg: dict, *, provider: str = None, model: str = None) -> dict:
     """解析出 {base_url, api_key, model}；解析不了抛 LLMError。结果带缓存。
 
-    有模型桥时只用桥（模型跟 DSH 走），provider/model 仅作为一次调用的提示，
-    不写回任何配置；无桥时才走直连环境变量或 DSH provider 注册表。
+    有模型桥时只用桥。provider/model 的优先级：本次调用的 want > 配置里的 pin >
+    最近一次桥响应的真实模型 > 进程启动时的 env 默认值；只有 pin（want 或配置）
+    才标记 pinned，由 _bridge_chat 随请求下发。无桥时才走直连环境变量或 DSH
+    provider 注册表。
     """
     llm_cfg = llm_cfg or {}
     env = os.environ
@@ -185,9 +210,22 @@ def resolve(llm_cfg: dict, *, provider: str = None, model: str = None) -> dict:
         return _CACHE[ck]
 
     if bridge:
+        want_route = (want_provider and want_model)
+        cfg_provider = str(llm_cfg.get("provider") or "").strip()
+        cfg_model = str(llm_cfg.get("model") or "").strip()
+        cfg_route = bool(cfg_provider and cfg_model and valid_route(cfg_provider, cfg_model))
+        if want_route and not valid_route(want_provider, want_model):
+            raise LLMError("invalid_model: provider/model 路由名不合法")
+        if want_route:
+            route = {"provider": want_provider.strip(), "model": want_model.strip()}
+        elif cfg_route:
+            route = {"provider": cfg_provider, "model": cfg_model}
+        else:
+            route = None
         out = {"bridge": True, "base_url": bridge["url"], "api_key": bridge["token"],
-               "provider": want_provider or bridge["provider"],
-               "model": want_model or bridge["model"] or "dsh"}
+               "provider": route["provider"] if route else (_LIVE["provider"] or bridge["provider"]),
+               "model": route["model"] if route else (_LIVE["model"] or bridge["model"] or "dsh"),
+               "pinned": bool(route)}
         _CACHE[ck] = out
         return out
 
@@ -250,6 +288,29 @@ def bridge_status(timeout_s: int = 3) -> dict:
             "provider": str(model.get("provider") or ""),
             "model": str(model.get("model") or ""),
             "reason": str(data.get("reason") or "")}
+
+
+def bridge_models(timeout_s: int = 5) -> dict:
+    """宿主目录里的 provider/model 清单（只读，不触发模型调用）；没有桥返回 {}。"""
+    ep = _bridge()
+    if not ep:
+        return {}
+    req = urllib.request.Request(
+        ep["url"] + "/models",
+        headers={"Authorization": "Bearer " + ep["token"]}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=max(2, int(timeout_s))) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return {"available": False, "reason": "unreachable"}
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return {"available": False, "reason": "rejected"}
+    out = {"available": bool(data.get("available")),
+           "providers": data.get("providers") if isinstance(data.get("providers"), list) else [],
+           "selection": data.get("selection") if isinstance(data.get("selection"), dict) else {}}
+    if data.get("reason"):
+        out["reason"] = str(data["reason"])
+    return out
 
 
 def model_tag(llm_cfg: dict, *, provider: str = None, model: str = None) -> str:

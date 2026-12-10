@@ -37,6 +37,9 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
       { action: 'saveLlm', payload: { enabled: true, threshold: 3 } },
       { action: 'saveLlm', payload: { enabled: true, provider: 'deepseek-account' } },
       { action: 'saveLlm', payload: { enabled: true, model: 'deepseek-flash' } },
+      { action: 'saveLlm', payload: { enabled: true, model: { provider: '', model: 'deepseek-flash' } } },
+      { action: 'saveLlm', payload: { enabled: true, model: { provider: 'deepseek-account' } } },
+      { action: 'saveLlm', payload: { enabled: true, model: { provider: 'deepseek-account', model: 'a b' } } },
       { action: 'saveLlm', payload: { enabled: true, base_url: 'https://example.test/v1' } },
       { action: 'saveLlm', payload: { enabled: true, api_key: 'sk-x' } },
       { action: 'unknown' },
@@ -46,6 +49,39 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
       assert.equal(reply.error, 'invalid_request');
     }
     assert.equal(called, 0);
+    handler.dispose();
+  });
+
+  test('the models action is owner-only, read-only and never starts Python', async () => {
+    let runnerCalls = 0;
+    const seen = [];
+    const handler = mod.createAdminHandler(async () => { runnerCalls += 1; return { ok: true }; },
+      async request => { seen.push(request); return { available: true, providers: [], selection: null }; });
+    const guest = { principal: { kind: 'guest' }, signal };
+    assert.equal((await handler.admin({ peer: guest }, { action: 'models' }, signal)).error, 'forbidden');
+    assert.equal((await handler.admin(invocation, { action: 'models', extra: 1 }, signal)).error, 'invalid_request');
+    assert.equal((await handler.admin(invocation,
+      { action: 'models', refresh: 'x'.repeat(9000) }, signal)).error, 'invalid_request');
+    const reply = await handler.admin(invocation, { action: 'models', refresh: true }, signal);
+    assert.equal(reply.ok, true);
+    assert.equal(reply.result.available, true);
+    assert.deepEqual(seen, [{ refresh: true }]);
+    assert.equal(runnerCalls, 0);
+    handler.dispose();
+  });
+
+  test('a pin is forwarded to the runner exactly as given', async () => {
+    let seen;
+    const handler = mod.createAdminHandler(async (action, payload) => {
+      seen = { action, payload };
+      return { ok: true, llm: { enabled: true } };
+    });
+    const reply = await handler.admin(invocation, {
+      action: 'saveLlm',
+      payload: { enabled: true, model: { provider: 'deepseek-account', model: 'deepseek-flash' } },
+    }, signal);
+    assert.equal(reply.ok, true);
+    assert.deepEqual(seen.payload.model, { provider: 'deepseek-account', model: 'deepseek-flash' });
     handler.dispose();
   });
 
@@ -69,9 +105,9 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
     const run = mod.createAdminRunner(launch);
     const status = await run('status', undefined, signal);
     assert.equal(status.ok, true);
-    assert.equal(status.version, '0.1.24');
+    assert.equal(status.version, '0.1.25');
     assert.deepEqual(Object.keys(status.llm).sort(),
-      ['allowed_sources', 'bridge', 'enabled', 'model', 'threshold']);
+      ['allowed_sources', 'bridge', 'default', 'enabled', 'model', 'threshold']);
     const written = await run('saveLlm', {
       enabled: true, allowed_sources: ['dsh'], threshold: 0.7,
     }, signal);
@@ -81,6 +117,14 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
     assert.deepEqual(Array.from(written.llm.allowed_sources), ['dsh']);
     assert.equal(written.llm.model.source, 'dsh');
     assert.equal(Object.hasOwn(written.llm, 'has_api_key'), false);
+    assert.equal(Object.hasOwn(written.llm, 'has_key'), false);
+    const pinned = await run('saveLlm', {
+      enabled: true, model: { provider: 'deepseek-account', model: 'deepseek-flash' },
+    }, signal);
+    assert.equal(pinned.llm.model.source, 'configured');
+    assert.equal(pinned.llm.model.label, 'deepseek-account / deepseek-flash');
+    const follow = await run('saveLlm', { enabled: false, model: null }, signal);
+    assert.equal(follow.llm.model.source, 'dsh');
   });
 
   console.log('admin handler: ok');
