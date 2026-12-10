@@ -42,9 +42,9 @@ def load_local() -> tuple[Config, bool]:
     # The legacy CLI setting is not a plugin sync grant. This override is
     # in-memory only; only an authorized, explicit sync_now call can enable it.
     cfg.email = {**cfg.email, "sync_enabled": False, "scoped_folders": _local_outlook_grant(cfg.email)}
-    # Extraction uses whatever the user configured for this home (llm.provider/model
-    # resolved through the DSH registry, key kept in memory). Never persist the
-    # runtime-only overrides below; never expand queries against a remote service.
+    # The model follows the harness selection (host ctx.llm bridge); the plugin
+    # stores only digest preferences. Never persist the runtime-only overrides
+    # below; never expand queries against a remote service.
     cfg.llm = {**cfg.llm}
     cfg.embedding = {"enabled": True, "provider": "local-bge",
                      "allow_remote_query_expansion": False}
@@ -105,7 +105,7 @@ def setup_sources(sources: list[str], outlook_sync: bool | None = None, outlook_
                 "note": "This does not enable Outlook sync, delete existing data or schedule sync."}
 
 
-def sync_now(provider: str = "", model: str = "", *, include_outlook: bool = False) -> dict:
+def sync_now(*, include_outlook: bool = False) -> dict:
     cfg, _ = load_local()
     try:
         with sync_lock(cfg.db_path):
@@ -119,12 +119,12 @@ def sync_now(provider: str = "", model: str = "", *, include_outlook: bool = Fal
                     return {"status": "not_configured", "outcome": "not_started",
                             "outlook": {"status": "disabled", "reason": "outlook_access_not_granted"}}
                 latest.email["sync_enabled"] = True
-            return _sync_and_record(latest, provider=provider, model=model)
+            return _sync_and_record(latest)
     except SyncBusy:
         return {"status": "busy", "outcome": "not_started", "retry_after_ms": 3000}
 
 
-def _sync_and_record(cfg, *, provider: str = "", model: str = ""):
+def _sync_and_record(cfg):
     from aimem.scheduler import refresh_local_index, sync
     from aimem.util import now_iso
     from sync_receipt import record
@@ -132,7 +132,7 @@ def _sync_and_record(cfg, *, provider: str = "", model: str = ""):
     # The caller holds the database lock through receipt commit.
     report = {"status": "failed", "phase": "ingest", "started_at": now_iso()}
     try:
-        s = sync(cfg, provider=provider, model=model)
+        s = sync(cfg)
         report["sources"] = {name: {k: val for k, val in result.items()
             if k in ("status", "files", "parsed", "skipped", "errors", "inserted", "decisions")}
             for name, result in s["sources"].items()}
@@ -641,6 +641,7 @@ class LocalApi(Api):
                 "memory_graph_tool": "evidence_only",
                 "preferences": {"enabled": bool((self.cfg.preferences or {}).get("enabled", True)),
                                 "injected": bool(snap.get("text"))},
+                "llm": _digest_prefs(self.cfg),
                 "scheduling": "Harness Regular + passive daily sync"}}
 
     def _can_embed(self) -> bool:
@@ -876,24 +877,38 @@ def _admin_count(conn, sql: str, params: tuple = ()) -> int:
         return 0
 
 
-def admin_status() -> dict:
-    """Read-only panel snapshot: ledger, vectors, mail grant, last run, LLM config."""
-    from aimem.llm import dsh_providers
+def _digest_prefs(cfg) -> dict:
+    """Digest preferences plus the harness-selected model; never any credential."""
+    from aimem.llm import bridge_status
+    llm = cfg.llm or {}
+    live = bridge_status()
+    provider = str(live.get("provider") or os.environ.get("AIMEM_LLM_PROVIDER") or "").strip()
+    model = str(live.get("model") or os.environ.get("AIMEM_LLM_MODEL") or "").strip()
+    label = "%s / %s" % (provider, model) if provider and model else (model or provider)
+    return {
+        "enabled": llm.get("enabled") is True,
+        "allowed_sources": [x for x in (llm.get("allowed_sources") or []) if isinstance(x, str)],
+        "threshold": float(cfg.auto_promote_threshold or 0.0),
+        "model": {"provider": provider, "model": model, "label": label, "source": "dsh"},
+        "bridge": {"available": bool(live.get("available")),
+                   "reason": str(live.get("reason") or ("" if live else "not_injected"))},
+    }
 
+
+def admin_status() -> dict:
+    """Read-only panel snapshot: ledger, vectors, mail grant, last run, digest preferences."""
     cfg = Config.load()
     home = cfg.home
     db_path = Path(cfg.db_path)
     status: dict = {
-        "ok": True, "version": "0.1.23", "home": str(home), "db": db_path.is_file(),
+        "ok": True, "version": "0.1.24", "home": str(home), "db": db_path.is_file(),
         "memories": {}, "active": 0, "candidates": 0, "evidence": 0,
         "embedded_active": 0, "embedding_model": "", "conflicts": 0,
         "last_success_at": None, "last_attempt_at": None, "last_error": None,
         "sources": sorted(cfg.sources or {}), "sync_days": int((cfg.email or {}).get("sync_days", 3) or 3),
         "outlook": {"enabled": False, "folders": 0, "history_from": None},
-        "llm": {"enabled": False, "provider": "", "model": "", "base_url": "",
-                "has_api_key": False, "allowed_sources": [],
-                "threshold": float(cfg.auto_promote_threshold or 0.0)},
-        "providers": [], "embedding": {"provider": "local-bge", "ready": False},
+        "llm": _digest_prefs(cfg),
+        "embedding": {"provider": "local-bge", "ready": False},
     }
     try:
         email = cfg.email or {}
@@ -903,28 +918,9 @@ def admin_status() -> dict:
             "folders": len(folders),
             "history_from": email.get("plugin_outlook_history_from") or None,
         }
-        llm = cfg.llm or {}
-        status["llm"] = {
-            "enabled": llm.get("enabled") is True,
-            "provider": str(llm.get("provider") or ""),
-            "model": str(llm.get("model") or ""),
-            "base_url": str(llm.get("base_url") or ""),
-            "has_api_key": bool(llm.get("api_key")),
-            "allowed_sources": [x for x in (llm.get("allowed_sources") or []) if isinstance(x, str)],
-            "threshold": float(cfg.auto_promote_threshold or 0.0),
-        }
         status["sources"] = sorted((cfg.sources or {}).keys())
     except Exception:
         pass
-    try:
-        for name, info in dsh_providers().items():
-            status["providers"].append({
-                "id": name,
-                "models": [m for m in (info.get("models") or []) if isinstance(m, str)][:60],
-            })
-        status["providers"].sort(key=lambda item: item["id"])
-    except Exception:
-        status["providers"] = []
     if not db_path.is_file():
         return status
     try:
@@ -988,35 +984,20 @@ def _write_config_data(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
+ADMIN_LLM_FIELDS = ("enabled", "allowed_sources", "threshold")
+LEGACY_LLM_FIELDS = ("provider", "model", "base_url", "api_key")
+
+
 def admin_set_llm(payload) -> dict:
-    """Patch only the LLM digest block plus the promotion threshold, without materializing defaults."""
+    """Patch only digest preferences; the model route always follows the harness."""
     if not isinstance(payload, dict) or not payload:
         return {"ok": False, "error": "invalid_request"}
-    unknown = set(payload) - {"enabled", "provider", "model", "base_url", "api_key",
-                               "allowed_sources", "threshold"}
+    unknown = set(payload) - set(ADMIN_LLM_FIELDS)
     if unknown:
         return {"ok": False, "error": "invalid_request", "fields": sorted(unknown)}
     enabled = payload.get("enabled")
     if not isinstance(enabled, bool):
         return {"ok": False, "error": "invalid_request", "field": "enabled"}
-
-    def optional_text(name: str, limit: int):
-        if name not in payload:
-            return None
-        value = _admin_text(payload.get(name, ""), limit)
-        if value is None:
-            raise ValueError(name)
-        return value
-
-    try:
-        provider = optional_text("provider", 64)
-        model = optional_text("model", 128)
-        base_url = optional_text("base_url", 300)
-        api_key = optional_text("api_key", 300)
-    except ValueError as exc:
-        return {"ok": False, "error": "invalid_request", "field": str(exc)}
-    if base_url and not base_url.startswith(("http://", "https://")):
-        return {"ok": False, "error": "invalid_request", "field": "base_url"}
     sources = payload.get("allowed_sources", None)
     if sources is not None:
         if not isinstance(sources, list) or len(sources) > 8:
@@ -1038,37 +1019,20 @@ def admin_set_llm(payload) -> dict:
         data = _read_config_data(path)
         llm = data.get("llm")
         llm = dict(llm) if isinstance(llm, dict) else {}
-        effective_provider = provider if provider is not None else str(llm.get("provider") or "")
-        effective_model = model if model is not None else str(llm.get("model") or "")
-        effective_base = base_url if base_url is not None else str(llm.get("base_url") or "")
-        if enabled and not effective_model:
-            return {"ok": False, "error": "provider_and_model_required"}
-        if enabled and not (effective_provider or effective_base):
-            return {"ok": False, "error": "provider_or_base_url_required"}
+        # The model is a harness setting now: drop any route or credential left here.
+        for key in LEGACY_LLM_FIELDS:
+            llm.pop(key, None)
+        kg = llm.get("extract_kg")
+        if isinstance(kg, dict):
+            llm["extract_kg"] = {k: v for k, v in kg.items() if k not in ("provider", "model")}
         llm["enabled"] = enabled
-        if provider is not None:
-            llm["provider"] = provider
-        if model is not None:
-            llm["model"] = model
-        if base_url is not None:
-            llm["base_url"] = base_url
-        if api_key is not None:
-            llm["api_key"] = api_key
         if sources is not None:
             llm["allowed_sources"] = sources
         data["llm"] = llm
         if threshold is not None:
             data["auto_promote_threshold"] = threshold
         _write_config_data(path, data)
-        return {"ok": True, "llm": {
-            "enabled": bool(llm.get("enabled")),
-            "provider": llm.get("provider", ""),
-            "model": llm.get("model", ""),
-            "base_url": llm.get("base_url", ""),
-            "has_api_key": bool(llm.get("api_key")),
-            "allowed_sources": llm.get("allowed_sources") or [],
-            "threshold": float(data.get("auto_promote_threshold") or 0.0),
-        }}
+    return {"ok": True, "llm": _digest_prefs(Config.load())}
 
 def admin_main(argv: list[str]) -> int:
     _ensure_utf8()
@@ -1122,22 +1086,18 @@ def create_server(api: LocalApi | None = None):
             return {"status": "failed", "error_type": type(exc).__name__}
 
     @server.tool(name="configure_llm")
-    def tool_configure_llm(enabled: bool, provider: str = "", model: str = "",
-                           allowed_sources: list[str] | None = None,
+    def tool_configure_llm(enabled: bool, allowed_sources: list[str] | None = None,
                            auto_promote_threshold: float | None = None) -> dict:
-        """Enable, disable, or retarget the LLM digestion model. Call only after the user explicitly
-        chose this in the current conversation; never turn it on by inference.
-        provider is a DSH provider id (for example deepseek-account or zai-coding-cn), model is the
-        model id under it. allowed_sources limits which collected sources may be sent out; recommend
-        ["dsh"] and never add email or generic xlsx. Omit allowed_sources to keep the current list.
-        auto_promote_threshold is 0..1; omit to keep the current value. The API key stays in DSH,
-        never in aimem config."""
+        """Turn memory digestion on or off, choose which sources may be sent to the model, and set
+        the promotion threshold. Call only after the user explicitly chose this in the current
+        conversation; never turn it on by inference. There is no model parameter: digestion always
+        uses the model DSH currently selects and the harness makes the call, so no provider, base
+        URL, or key is ever configured or stored here. allowed_sources limits which collected
+        sources may be sent out; recommend ["dsh"] and never add email or generic xlsx. Omit
+        allowed_sources to keep the current list. auto_promote_threshold is 0..1; omit to keep the
+        current value."""
         _record_mcp_activity()
         payload = {"enabled": enabled}
-        if provider:
-            payload["provider"] = provider
-        if model:
-            payload["model"] = model
         if allowed_sources is not None:
             payload["allowed_sources"] = allowed_sources
         if auto_promote_threshold is not None:
@@ -1148,7 +1108,7 @@ def create_server(api: LocalApi | None = None):
             return {"ok": False, "error": type(exc).__name__}
 
     @server.tool(name="sync_now")
-    def tool_sync(provider: str = "", model: str = "", include_outlook: bool = False) -> dict:
+    def tool_sync(include_outlook: bool = False) -> dict:
         """Run one incremental local sync + decision projection + graph/index refresh. Call only on explicit
         user request, including a user-configured Regular. Outlook is skipped by default, even if mail
         tools are authorized. Set include_outlook=true only if the user explicitly requested Outlook sync
@@ -1156,7 +1116,7 @@ def create_server(api: LocalApi | None = None):
         wait briefly and retry once. No task is created or edited."""
         _record_mcp_activity()
         try:
-            return sync_now(provider=provider, model=model, include_outlook=include_outlook)
+            return sync_now(include_outlook=include_outlook)
         except Exception as exc:
             print(f"aimem sync failed: {type(exc).__name__}", file=sys.stderr)
             return {"status": "failed", "error_type": type(exc).__name__}

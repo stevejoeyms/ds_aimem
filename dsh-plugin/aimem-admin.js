@@ -10,15 +10,12 @@ function authorized(peer, signal, lifetime) {
     && peer.signal?.aborted === false && signal?.aborted === false
 }
 
+// The model route belongs to the harness: a save carries digest preferences only.
 function validSave(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false
   const keys = Object.keys(payload)
-  if (keys.some(k => !['enabled', 'provider', 'model', 'base_url', 'api_key', 'allowed_sources', 'threshold'].includes(k))) return false
+  if (keys.some(k => !['enabled', 'allowed_sources', 'threshold'].includes(k))) return false
   if (typeof payload.enabled !== 'boolean') return false
-  if (typeof payload.provider !== 'string' || payload.provider.length > 64) return false
-  if (typeof payload.model !== 'string' || payload.model.length > 128) return false
-  if (payload.base_url !== undefined && (typeof payload.base_url !== 'string' || payload.base_url.length > 300)) return false
-  if (payload.api_key !== undefined && (typeof payload.api_key !== 'string' || payload.api_key.length > 300)) return false
   if (payload.allowed_sources !== undefined) {
     const list = payload.allowed_sources
     if (!Array.isArray(list) || list.length > 8 || list.some(x => x !== 'dsh')) return false
@@ -70,11 +67,13 @@ export function createAdminHandler(run) {
 export function createAdminRunner(launch) {
   return (action, payload, signal) => new Promise((resolve, reject) => {
     signal.throwIfAborted()
-    const { command, args } = launch()
+    const { command, args, env: launchEnv } = launch()
     const env = {}
     for (const [key, value] of Object.entries(process.env)) {
       if (/^(systemroot|windir|temp|tmp|dsh_home|aimem_home)$/i.test(key)) env[key] = value
     }
+    // The status read reports the harness model through this loopback bridge.
+    Object.assign(env, launchEnv || {})
     const child = spawn(command, [...args, action === 'saveLlm' ? 'admin-set-llm' : 'admin-status'], {
       shell: false, windowsHide: true, env, stdio: ['pipe', 'pipe', 'ignore'],
     })

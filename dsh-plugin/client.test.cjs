@@ -16,14 +16,20 @@ const filename = path.join(__dirname, 'client.cjs');
 const code = fs.readFileSync(filename, 'utf8');
 
 const status = {
-  ok: true, version: '0.1.23', home: 'C:/tmp/aimem', db: true,
+  ok: true, version: '0.1.24', home: 'C:/tmp/aimem', db: true,
   memories: { active: 20, candidate: 4 }, active: 20, candidates: 4, evidence: 571,
   embedded_active: 20, embedding_model: 'bge', conflicts: 2,
   last_success_at: '2026-12-10T10:57:09+00:00', last_attempt_at: null, last_error: null,
   sources: ['dsh'], sync_days: 3,
   outlook: { enabled: true, folders: 9, history_from: null },
-  llm: { enabled: false, provider: '', model: '', base_url: '', has_api_key: false, allowed_sources: [], threshold: 0 },
-  providers: [{ id: 'openrouter', models: ['deepseek/deepseek-chat'] }],
+  llm: {
+    enabled: false, allowed_sources: [], threshold: 0,
+    model: {
+      provider: 'deepseek-account', model: 'deepseek-flash',
+      label: 'deepseek-account / deepseek-flash', source: 'dsh',
+    },
+    bridge: { available: true, reason: '' },
+  },
 };
 
 function fakeReact() {
@@ -184,14 +190,14 @@ test('panel renders status, saves the LLM form and opens the initialize draft', 
   assert.equal(starts.length, 1);
   assert.match(starts[0][1].prompt, /初始化消化/);
 
+  assert.match(text, /deepseek-account \/ deepseek-flash/, 'panel shows the DSH model read-only');
+  assert.equal(tree.root.findAllByType('input').filter(input => input.props.list).length, 0,
+    'no provider or model datalist inputs remain');
   const checkboxes = tree.root.findAllByType('input').filter(input => input.props.type === 'checkbox');
-  const provider = tree.root.findAllByType('input').find(input => input.props.list === 'aimem-provider-list');
-  const model = tree.root.findAllByType('input').find(input => input.props.list === 'aimem-model-list');
+  assert.equal(checkboxes.length, 2, 'only enabled and DSH-only remain');
   await act(async () => {
     checkboxes[0].props.onChange({ target: { checked: true } });
     checkboxes[1].props.onChange({ target: { checked: true } });
-    provider.props.onChange({ target: { value: 'openrouter' } });
-    model.props.onChange({ target: { value: 'deepseek/deepseek-chat' } });
   });
   let saved;
   setRpc(async (_scope, _endpoint, payload) => {
@@ -201,9 +207,8 @@ test('panel renders status, saves the LLM form and opens the initialize draft', 
   const save = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('保存配置'));
   assert.ok(save, 'save button');
   await act(async () => { await save.props.onClick(); });
+  assert.deepEqual(Object.keys(saved).sort(), ['allowed_sources', 'enabled', 'threshold']);
   assert.equal(saved.enabled, true);
-  assert.equal(saved.provider, 'openrouter');
-  assert.equal(saved.model, 'deepseek/deepseek-chat');
   assert.deepEqual(Array.from(saved.allowed_sources), ['dsh']);
   setRpc(async () => ({ ok: true, value: { ok: true, result: status } }));
   console.log('client panel: ok');
@@ -216,7 +221,7 @@ test('an empty allowlist renders unchecked and saves the empty list', async () =
   const main = registrations.find(entry => entry.options.name === 'main');
   const empty = {
     ...status,
-    llm: { ...status.llm, enabled: true, provider: 'openrouter', model: 'deepseek/deepseek-chat', allowed_sources: [] },
+    llm: { ...status.llm, enabled: true, allowed_sources: [] },
   };
   let saved;
   const api = {
@@ -234,4 +239,33 @@ test('an empty allowlist renders unchecked and saves the empty list', async () =
   const save = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('保存配置'));
   await act(async () => { await save.props.onClick(); });
   assert.deepEqual(Array.from(saved.allowed_sources), []);
+});
+
+test('a host without the model bridge says so instead of asking for a key', async () => {
+  const { plugin } = loadPlugin(React);
+  const { ctx, registrations } = fakeContext();
+  plugin.apply(ctx);
+  const main = registrations.find(entry => entry.options.name === 'main');
+  const degraded = {
+    ...status,
+    llm: {
+      ...status.llm,
+      model: { provider: '', model: '', label: '', source: 'dsh' },
+      bridge: { available: false, reason: 'not_injected' },
+    },
+  };
+  const api = {
+    status: async () => degraded,
+    saveLlm: async payload => payload,
+    startDigest: async () => ({ message: '' }),
+  };
+  let tree;
+  await act(async () => {
+    tree = TestRenderer.create(React.createElement(main.component, { api }));
+  });
+  const text = JSON.stringify(tree.toJSON());
+  assert.match(text, /DSH 暂未提供可用模型/);
+  assert.match(text, /not_injected/);
+  assert.equal(tree.root.findAllByType('input').filter(input => input.props.type === 'password').length, 0,
+    'no secret input exists');
 });

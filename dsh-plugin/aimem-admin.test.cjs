@@ -33,9 +33,12 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
     const cases = [
       { action: 'status', extra: 1 },
       { action: 'saveLlm', payload: { enabled: 'yes' } },
-      { action: 'saveLlm', payload: { enabled: true, provider: 'p', model: 'm', allowed_sources: ['email'] } },
-      { action: 'saveLlm', payload: { enabled: true, provider: 'p', model: 'm', threshold: 3 } },
-      { action: 'saveLlm', payload: { enabled: true, provider: 'p', model: 'm', base_url: 42 } },
+      { action: 'saveLlm', payload: { enabled: true, allowed_sources: ['email'] } },
+      { action: 'saveLlm', payload: { enabled: true, threshold: 3 } },
+      { action: 'saveLlm', payload: { enabled: true, provider: 'deepseek-account' } },
+      { action: 'saveLlm', payload: { enabled: true, model: 'deepseek-flash' } },
+      { action: 'saveLlm', payload: { enabled: true, base_url: 'https://example.test/v1' } },
+      { action: 'saveLlm', payload: { enabled: true, api_key: 'sk-x' } },
       { action: 'unknown' },
     ];
     for (const request of cases) {
@@ -66,14 +69,18 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
     const run = mod.createAdminRunner(launch);
     const status = await run('status', undefined, signal);
     assert.equal(status.ok, true);
-    assert.equal(status.version, '0.1.23');
+    assert.equal(status.version, '0.1.24');
+    assert.deepEqual(Object.keys(status.llm).sort(),
+      ['allowed_sources', 'bridge', 'enabled', 'model', 'threshold']);
     const written = await run('saveLlm', {
-      enabled: true, provider: 'openrouter', model: 'deepseek/deepseek-chat',
-      base_url: 'https://openrouter.ai/api/v1', allowed_sources: ['dsh'], threshold: 0.7,
+      enabled: true, allowed_sources: ['dsh'], threshold: 0.7,
     }, signal);
     assert.equal(written.ok, true);
+    assert.equal(written.llm.enabled, true);
     assert.equal(written.llm.threshold, 0.7);
-    assert.equal(written.llm.has_api_key, true);
+    assert.deepEqual(Array.from(written.llm.allowed_sources), ['dsh']);
+    assert.equal(written.llm.model.source, 'dsh');
+    assert.equal(Object.hasOwn(written.llm, 'has_api_key'), false);
   });
 
   console.log('admin handler: ok');

@@ -4,6 +4,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { adminService, createAdminRunner } from './aimem-admin.js'
+import { createLlmBridge } from './aimem-llm-bridge.js'
 
 export const name = 'aimem-memory'
 export const inject = ['tools', 'systemPrompt']
@@ -21,7 +22,7 @@ export function preferenceContext(env = process.env) {
   }
 }
 
-export function launchOptions(env = process.env) {
+export function launchOptions(env = process.env, extra = {}) {
   if (process.platform !== 'win32' || process.arch !== 'x64') {
     throw Error('aimem-memory needs Windows x64 DeepSeek Harness Desktop')
   }
@@ -36,7 +37,7 @@ export function launchOptions(env = process.env) {
   for (const key of ['DSH_HOME', 'AIMEM_HOME']) if (env[key]) childEnv[key] = env[key]
   return { serverName: 'aimem_local', transport: 'stdio', command,
     args: ['-I', '-S', '-B', fileURLToPath(new URL('./plugin_runtime.py', import.meta.url))],
-    env: childEnv, startupTimeoutMs: 45000, toolCallTimeoutMs: 900000,
+    env: { ...childEnv, ...extra }, startupTimeoutMs: 45000, toolCallTimeoutMs: 900000,
     failOnStartupError: true }
 }
 
@@ -62,11 +63,24 @@ export function resolveBridge(env = process.env, dependency = '@deepseek-ai/dsh-
 }
 
 export async function apply(ctx) {
-  const bridge = await import(pathToFileURL(resolveBridge()).href)
-  const fiber = ctx.plugin(bridge, launchOptions())
+  // Every model call is answered by the harness on the DSH-selected model; the
+  // runtime only receives a loopback endpoint plus this process's token.
+  const llm = createLlmBridge(ctx, {
+    load: async () => import(pathToFileURL(resolveBridge(process.env, '@deepseek-ai/dsh-llm')).href),
+  })
+  let bridgeEnv = {}
+  try {
+    bridgeEnv = llm.env(await llm.listen())
+    ctx.on('dispose', () => llm.close())
+  } catch {
+    llm.close()
+  }
+  const options = () => launchOptions(process.env, bridgeEnv)
+  const mcp = await import(pathToFileURL(resolveBridge()).href)
+  const fiber = ctx.plugin(mcp, options())
   await fiber.await()
   const protocol = await import(pathToFileURL(resolveBridge(process.env, '@deepseek-ai/dsh-typert-protocol')).href)
-  await ctx.plugin(adminService(protocol, createAdminRunner(launchOptions))).await()
+  await ctx.plugin(adminService(protocol, createAdminRunner(options))).await()
   // Re-read every assembly: a revoked or emptied snapshot stops injecting, and a
   // temporary instruction never lands here because it never enters the ledger.
   if (ctx.systemPrompt?.context) {

@@ -1,6 +1,6 @@
 {
   "name": "@local/aimem-memory",
-  "version": "0.1.23",
+  "version": "0.1.24",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -15,6 +15,7 @@
     "index.js",
     "client.cjs",
     "aimem-admin.js",
+    "aimem-llm-bridge.js",
     "plugin_runtime.py",
     "sync_receipt.py",
     "embedding_runtime.py",

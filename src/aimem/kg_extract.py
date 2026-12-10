@@ -64,31 +64,22 @@ def eligible(cfg, text, source) -> str:
     return body if len(body.strip()) >= 40 else ""
 
 
-def state_hash(cfg, body: str, *, provider: str = "", model: str = "") -> str:
-    llm_cfg = cfg.llm or {}
-    kg = _kg_cfg(cfg)
-    tag = "|".join([kg.get("provider") or provider or llm_cfg.get("provider")
-                    or llm_cfg.get("base_url") or "",
-                    kg.get("model") or model or llm_cfg.get("model") or "",
-                    llm_cfg.get("api_key") or "", "kg-v%s" % PROMPT_VERSION])
+def state_hash(cfg, body: str) -> str:
+    from . import llm
+    tag = "|".join([llm.model_tag(cfg.llm or {}), "kg-v%s" % PROMPT_VERSION])
     return content_hash(tag + "\n" + body)
 
 
-def call(cfg, body: str, *, provider: str = "", model: str = ""):
-    """HTTP 调用（并发段）。返回 (model_tag, raw_output)；失败抛 LLMError。"""
+def call(cfg, body: str):
+    """模型调用（并发段）。返回 (model_tag, raw_output)；失败抛 LLMError。"""
     from . import llm
-    kg = _kg_cfg(cfg)
     llm_cfg = cfg.llm or {}
-    want_provider = kg.get("provider") or provider or ""
-    want_model = kg.get("model") or model or ""
-    opts = ({"provider": want_provider, "model": want_model}
-            if (want_provider or want_model) else {})
     out = llm.chat(llm_cfg, [
         {"role": "system", "content": PROMPT},
         {"role": "user", "content": body},
     ], max_tokens=int(llm_cfg.get("max_tokens") or 2000),
-       timeout_s=int(llm_cfg.get("timeout_s") or 90), **opts)
-    return llm.resolve(llm_cfg, **opts)["model"], out
+       timeout_s=int(llm_cfg.get("timeout_s") or 90))
+    return llm.model_tag(llm_cfg), out
 
 
 def _evidence(store, key, quote, model_tag) -> str:

@@ -111,8 +111,10 @@ class KGExtractTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_switching_model_is_a_new_batch(self):
-        base = kg_extract.state_hash(self.cfg, BODY)
-        other = kg_extract.state_hash(self.cfg, BODY, provider="dnova", model="DeepSeek-V4-Flash")
+        with patch("aimem.llm.model_tag", return_value="deepseek-account/deepseek-flash"):
+            base = kg_extract.state_hash(self.cfg, BODY)
+        with patch("aimem.llm.model_tag", return_value="zai-coding-cn/glm-5.3"):
+            other = kg_extract.state_hash(self.cfg, BODY)
         self.assertNotEqual(base, other)
 
     def test_disabled_extractor_does_not_run(self):

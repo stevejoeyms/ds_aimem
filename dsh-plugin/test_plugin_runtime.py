@@ -819,7 +819,7 @@ class AdminConfigTest(unittest.TestCase):
             self.assertEqual(status["active"], 0)
             self.assertFalse((Path(tmp) / "memory.db").exists())
 
-    def test_set_llm_validates_and_persists_only_llm(self):
+    def test_set_llm_validates_and_persists_only_preferences(self):
         from contextlib import nullcontext
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -827,46 +827,62 @@ class AdminConfigTest(unittest.TestCase):
             with mock.patch.dict(os.environ, env), mock.patch.object(
                     plugin_runtime, "writer_lock", lambda home: nullcontext()):
                 cases = [
-                    ({"enabled": True, "provider": "", "model": "m"}, "provider_or_base_url_required"),
-                    ({"enabled": True, "provider": "p", "model": ""}, "provider_and_model_required"),
-                    ({"enabled": True, "provider": "p", "model": "m", "allowed_sources": ["email"]}, "unsupported_source"),
-                    ({"enabled": True, "provider": "p", "model": "m", "threshold": 1.5}, "invalid_request"),
-                    ({"enabled": "yes", "provider": "p", "model": "m"}, "invalid_request"),
+                    ({"enabled": True, "allowed_sources": ["email"]}, "unsupported_source"),
+                    ({"enabled": True, "threshold": 1.5}, "invalid_request"),
+                    ({"enabled": "yes"}, "invalid_request"),
+                    ({"enabled": True, "provider": "deepseek-account"}, "invalid_request"),
+                    ({"enabled": True, "model": "deepseek-flash"}, "invalid_request"),
+                    ({"enabled": True, "base_url": "https://example.test/v1"}, "invalid_request"),
+                    ({"enabled": True, "api_key": "sk-test-secret"}, "invalid_request"),
                 ]
                 for payload, error in cases:
                     self.assertEqual(plugin_runtime.admin_set_llm(payload)["error"], error)
+                self.assertFalse((Path(tmp) / "config.json").exists())
 
                 saved = plugin_runtime.admin_set_llm({
-                    "enabled": True,
-                    "provider": "openrouter",
-                    "model": "deepseek/deepseek-chat",
-                    "base_url": "https://openrouter.ai/api/v1",
-                    "api_key": "sk-test-secret",
-                    "allowed_sources": ["dsh"],
-                    "threshold": 0.7,
+                    "enabled": True, "allowed_sources": ["dsh"], "threshold": 0.7,
                 })
                 self.assertTrue(saved["ok"])
-                self.assertTrue(saved["llm"]["has_api_key"])
+                self.assertEqual(sorted(saved["llm"]),
+                                 ["allowed_sources", "bridge", "enabled", "model", "threshold"])
+                self.assertEqual(saved["llm"]["model"]["source"], "dsh")
                 cfg = Config.load()
-                self.assertEqual(cfg.llm["provider"], "openrouter")
                 self.assertEqual(cfg.llm["allowed_sources"], ["dsh"])
                 self.assertEqual(cfg.auto_promote_threshold, 0.7)
+                self.assertNotIn("provider", cfg.llm)
+                self.assertNotIn("api_key", cfg.llm)
                 raw = json.loads((Path(tmp) / "config.json").read_text(encoding="utf-8"))
                 self.assertEqual(set(raw), {"llm", "auto_promote_threshold"})
+                self.assertEqual(set(raw["llm"]), {"enabled", "allowed_sources"})
                 self.assertNotIn("sources", raw)
                 local, prepared = plugin_runtime.load_local()
                 self.assertFalse(prepared)
                 self.assertEqual(sorted(local.sources), ["dsh"])
-                # A payload without base_url keeps the configured endpoint.
-                again = plugin_runtime.admin_set_llm({
-                    "enabled": True, "provider": "openrouter", "model": "another-model",
-                })
-                self.assertTrue(again["ok"])
-                self.assertEqual(Config.load().llm["base_url"], "https://openrouter.ai/api/v1")
-                self.assertEqual(Config.load().llm["api_key"], "sk-test-secret")
                 status = plugin_runtime.admin_status()
-                self.assertTrue(status["llm"]["has_api_key"])
+                self.assertNotIn("providers", status)
+                self.assertFalse(status["llm"]["bridge"]["available"])
                 self.assertNotIn("sk-test-secret", json.dumps(status, ensure_ascii=False))
+
+    def test_set_llm_clears_legacy_model_fields(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            home.joinpath("config.json").write_text(json.dumps({
+                "llm": {
+                    "enabled": True, "provider": "openrouter", "model": "deepseek/deepseek-chat",
+                    "base_url": "https://openrouter.ai/api/v1", "api_key": "sk-old",
+                    "allowed_sources": ["dsh"], "extract_kg": {"enabled": True, "provider": "x", "model": "y"},
+                },
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AIMEM_HOME": tmp, "DSH_HOME": tmp}), \
+                    mock.patch.object(plugin_runtime, "writer_lock", lambda path: nullcontext()):
+                saved = plugin_runtime.admin_set_llm({"enabled": False})
+            self.assertTrue(saved["ok"])
+            raw = json.loads((home / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(raw["llm"]), {"enabled", "allowed_sources", "extract_kg"})
+            self.assertEqual(raw["llm"]["extract_kg"], {"enabled": True})
+            self.assertFalse(raw["llm"]["enabled"])
 
     def test_status_does_not_write_receipt(self):
         from aimem.db import connect, init_db
@@ -889,6 +905,100 @@ class AdminConfigTest(unittest.TestCase):
             self.assertEqual(second["active"], 1)
             self.assertEqual(before, after)
             self.assertFalse((Path(tmp) / "dsh-plugin.lock").exists())
+
+
+class LlmBridgeTest(unittest.TestCase):
+    """The runtime never owns a model route: it posts to the host bridge instead."""
+
+    ENV = {
+        "AIMEM_LLM_BRIDGE_URL": "http://127.0.0.1:8123",
+        "AIMEM_LLM_BRIDGE_TOKEN": "t" * 64,
+        "AIMEM_LLM_PROVIDER": "deepseek-account",
+        "AIMEM_LLM_MODEL": "deepseek-flash",
+    }
+
+    def setUp(self):
+        from aimem import llm
+        self.llm = llm
+        llm.clear_cache()
+
+    def tearDown(self):
+        self.llm.clear_cache()
+
+    def test_bridge_requires_loopback_and_a_token(self):
+        llm = self.llm
+        self.assertEqual(llm._bridge({}), {})
+        self.assertEqual(llm._bridge({"AIMEM_LLM_BRIDGE_URL": "http://10.0.0.5:8123",
+                                      "AIMEM_LLM_BRIDGE_TOKEN": "t"}), {})
+        self.assertEqual(llm._bridge({"AIMEM_LLM_BRIDGE_URL": "http://127.0.0.1:8123"}), {})
+        self.assertEqual(llm._bridge({"AIMEM_LLM_BRIDGE_TOKEN": "t"}), {})
+        got = llm._bridge(dict(self.ENV, AIMEM_LLM_BRIDGE_URL="http://127.0.0.1:8123/"))
+        self.assertEqual(got["url"], "http://127.0.0.1:8123")
+        self.assertEqual(got["model"], "deepseek-flash")
+
+    def test_resolve_prefers_the_bridge_over_any_config(self):
+        with mock.patch.dict(os.environ, self.ENV):
+            ep = self.llm.resolve({"provider": "openrouter", "base_url": "https://example.test/v1",
+                                   "api_key": "sk-config"})
+            tag = self.llm.model_tag({})
+        self.assertTrue(ep["bridge"])
+        self.assertEqual(ep["base_url"], "http://127.0.0.1:8123")
+        self.assertEqual(ep["api_key"], self.ENV["AIMEM_LLM_BRIDGE_TOKEN"])
+        self.assertEqual(ep["model"], "deepseek-flash")
+        self.assertEqual(tag, "deepseek-account/deepseek-flash")
+
+    def test_chat_posts_to_the_bridge_and_keeps_the_actual_model(self):
+        seen = {}
+
+        class _Resp:
+            def __init__(self, payload):
+                self.data = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self.data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fake_urlopen(request, timeout=None):
+            seen["url"] = request.full_url
+            seen["auth"] = request.get_header("Authorization")
+            seen["body"] = json.loads(request.data.decode("utf-8"))
+            return _Resp({"ok": True, "content": "[]",
+                          "model": {"provider": "zai-coding-cn", "model": "glm-5.3"}})
+
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch("aimem.llm.urllib.request.urlopen", fake_urlopen):
+            out = self.llm.chat({}, [{"role": "user", "content": "hello"}], max_tokens=32)
+            tag = self.llm.model_tag({})
+        self.assertEqual(out, "[]")
+        self.assertEqual(seen["url"], "http://127.0.0.1:8123/chat")
+        self.assertEqual(seen["auth"], "Bearer " + self.ENV["AIMEM_LLM_BRIDGE_TOKEN"])
+        self.assertEqual(seen["body"]["messages"], [{"role": "user", "content": "hello"}])
+        self.assertEqual(seen["body"]["max_tokens"], 32)
+        self.assertEqual(tag, "zai-coding-cn/glm-5.3")
+
+    def test_bridge_errors_become_llm_errors(self):
+        def fake_urlopen(request, timeout=None):
+            raise OSError("connection refused")
+
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch("aimem.llm.urllib.request.urlopen", fake_urlopen):
+            with self.assertRaises(self.llm.LLMError) as caught:
+                self.llm.chat({}, [{"role": "user", "content": "x"}])
+        self.assertIn("bridge_unavailable", str(caught.exception))
+
+    def test_status_reports_an_unreachable_bridge(self):
+        with mock.patch.dict(os.environ, self.ENV), \
+                mock.patch("aimem.llm.urllib.request.urlopen", side_effect=OSError("nope")):
+            live = self.llm.bridge_status()
+        self.assertFalse(live["available"])
+        self.assertEqual(live["reason"], "unreachable")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(self.llm.bridge_status(), {})
 
 
 if __name__ == "__main__":

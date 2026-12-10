@@ -325,11 +325,11 @@ def _ingest_mail_hits(cfg, store, backend, folder, hits, result, *, scoped, wind
             result["errors"] += 1
 
 
-def _run_llm_pool(cfg, tasks: list, *, provider: str = "", model: str = "") -> dict:
-    """并发 LLM 提取：HTTP 在锁外并发，写库段持锁串行（SQLite 写安全）。
+def _run_llm_pool(cfg, tasks: list) -> dict:
+    """并发模型提取：调用在锁外并发，写库段持锁串行（SQLite 写安全）。
 
     每个任务两条线：用户中心事实（llm_extract）与实体/关系（kg_extract）。
-    provider/model 是本次调用的显式覆盖（“这次换别的模型”），不写回配置。
+    模型由 DSH 当前选择决定，这里没有任何 per-call 覆盖。
     kg 失败只记账，不影响事实提取与规则管道。
     """
     import threading
@@ -341,7 +341,6 @@ def _run_llm_pool(cfg, tasks: list, *, provider: str = "", model: str = "") -> d
     init_db(conn)
     store = MemoryStore(conn, journal=backup.journaler(cfg))
     lock = threading.Lock()
-    override = {"provider": provider or None, "model": model or None}
     total = {"status": "ok", "tasks": len(tasks), "drafts": 0, "errors": 0,
              "kg_entities": 0, "kg_relations": 0, "kg_errors": 0, "samples": []}
 
@@ -363,7 +362,7 @@ def _run_llm_pool(cfg, tasks: list, *, provider: str = "", model: str = "") -> d
                         "SELECT 1 FROM llm_extract_state WHERE content_hash=?",
                         (h,)).fetchone()
                 if not cached:
-                    model_tag, out = llm_extract.call(cfg, body, **override)  # HTTP
+                    model_tag, out = llm_extract.call(cfg, body)  # 模型调用
                     with lock:
                         drafts = llm_extract.ingest(                     # 写库
                             cfg, store, body=body, raw_out=out, model_tag=model_tag,
@@ -372,14 +371,13 @@ def _run_llm_pool(cfg, tasks: list, *, provider: str = "", model: str = "") -> d
             try:
                 kg_body = kg_extract.eligible(cfg, text, source)
                 if kg_body:
-                    kh = kg_extract.state_hash(cfg, kg_body, provider=provider,
-                                               model=model)
+                    kh = kg_extract.state_hash(cfg, kg_body)
                     with lock:
                         kg_cached = conn.execute(
                             "SELECT 1 FROM kg_extract_state WHERE content_hash=?",
                             (kh,)).fetchone()
                     if not kg_cached:
-                        kg_tag, kg_out = kg_extract.call(cfg, kg_body, **override)
+                        kg_tag, kg_out = kg_extract.call(cfg, kg_body)
                         with lock:
                             got = kg_extract.ingest(cfg, store, body=kg_body,
                                                     raw_out=kg_out,
@@ -410,8 +408,7 @@ def _decision_counts():
     return dict.fromkeys(("inserted", "blocked", "unchanged", "affected_issues"), 0)
 
 
-def sync(cfg: Config = None, sources=None, full: bool = False, *,
-         provider: str = "", model: str = "") -> dict:
+def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
     cfg = cfg or Config.load()
     conn = connect(cfg.db_path)
     init_db(conn)
@@ -427,11 +424,7 @@ def sync(cfg: Config = None, sources=None, full: bool = False, *,
     if (cfg.llm or {}).get("enabled"):
         try:
             from . import llm
-            if provider or model:
-                llm.resolve(cfg.llm, provider=provider or None,
-                            model=model or None)
-            else:
-                llm.resolve(cfg.llm)
+            llm.resolve(cfg.llm)
             llm_ok = True
         except Exception as e:
             summary["llm"] = {"status": "disabled", "error": str(e)[:200]}
@@ -522,8 +515,7 @@ def sync(cfg: Config = None, sources=None, full: bool = False, *,
     # 并发 LLM 提取（HTTP 并发，写库串行；失败降级不影响规则管道）
     if llm_ok and llm_tasks:
         try:
-            summary["llm"] = _run_llm_pool(cfg, llm_tasks, provider=provider,
-                                            model=model)
+            summary["llm"] = _run_llm_pool(cfg, llm_tasks)
         except Exception as e:
             summary["llm"] = {"status": "failed", "error": str(e)[:200]}
     conn.commit()

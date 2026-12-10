@@ -41,28 +41,23 @@ def eligible(cfg, text, source) -> str:
 
 
 def state_hash(cfg, body: str) -> str:
-    llm_cfg = cfg.llm or {}
-    tag = "%s|%s|%s" % (llm_cfg.get("provider") or llm_cfg.get("base_url") or "",
-                        llm_cfg.get("model") or "", llm_cfg.get("api_key") or "")
-    return content_hash(tag + "\n" + body)
+    from . import llm
+    return content_hash(llm.model_tag(cfg.llm or {}) + "\n" + body)
 
 
-def call(cfg, body: str, *, provider: str = None, model: str = None):
-    """HTTP 调用（并发段）。返回 (model_tag, raw_output)；失败抛 LLMError。
+def call(cfg, body: str):
+    """模型调用（并发段）。返回 (model_tag, raw_output)；失败抛 LLMError。
 
-    provider/model 是单次调用的显式覆盖（"这次换别的模型"），不写回配置。
+    模型由 DSH 当前选择决定，这里不做任何 per-call 覆盖。
     """
     from . import llm
     llm_cfg = cfg.llm or {}
-    # 只有真的覆盖时才带 kwargs：不带覆盖的调用保持老签名（桩/旧后端可替换）。
-    opts = {"provider": provider, "model": model} if (provider or model) else {}
     out = llm.chat(llm_cfg, [
         {"role": "system", "content": PROMPT},
         {"role": "user", "content": body},
     ], max_tokens=int(llm_cfg.get("max_tokens") or 2000),
-       timeout_s=int(llm_cfg.get("timeout_s") or 90), **opts)
-    model_tag = llm.resolve(llm_cfg, **opts)["model"]
-    return model_tag, out
+       timeout_s=int(llm_cfg.get("timeout_s") or 90))
+    return llm.model_tag(llm_cfg), out
 
 
 def ingest(cfg, store, *, body, raw_out, model_tag, h, key, project, scope,

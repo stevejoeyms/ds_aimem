@@ -26,8 +26,6 @@ window.__ModuleLoader__.load({
       busy: '上一项操作还没结束，请稍后再试。',
       invalid_request: '配置格式不正确，请检查后重试。',
       operation_failed: '本机记忆服务执行失败，请查看插件日志。',
-      provider_and_model_required: '启用 LLM 需要同时填写 provider 和模型。',
-      provider_or_base_url_required: '启用 LLM 需要 provider，或填写直连 Base URL。',
       unsupported_source: '来源不在允许列表内。',
     };
 
@@ -92,8 +90,9 @@ window.__ModuleLoader__.load({
       const mail = status && status.outlook && status.outlook.enabled
         ? '已授权 ' + status.outlook.folders + ' 个文件夹'
         : '未授权（只能由我在本机用 outlook select 授权，你不能新增文件夹）';
+      const model = status && status.llm && status.llm.model && status.llm.model.label;
       const llm = status && status.llm && status.llm.enabled
-        ? '已启用（' + (status.llm.provider || '直连') + ' / ' + (status.llm.model || '未填模型') + '）'
+        ? '已启用（当前 DSH 模型 ' + (model || '未知') + '）'
         : '未启用';
       return [
         '【本地记忆 · 初始化消化】',
@@ -129,7 +128,7 @@ window.__ModuleLoader__.load({
         '2. 如果选了回填起点，不要假装你能改配置；按我的选择输出一条可复制的本机命令：',
         '   只扫最近 3 天：& $python -I -S -B $pluginRuntime outlook select --folder "<精确文件夹路径>" --recent-only',
         '   指定起点：& $python -I -S -B $pluginRuntime outlook select --folder "<精确文件夹路径>" --history-from "<ISO 时间>"',
-        '3. 需要 LLM 时，先调用 configure_llm(enabled=true, provider=..., model=..., allowed_sources=["dsh"])；provider/model 用我确认的值，或先问我。',
+        '3. 需要 LLM 时，先调用 configure_llm(enabled=true, allowed_sources=["dsh"])；模型不用选，用的是 DSH 当前模型（' + (model || '未知') + '），不要传 provider/model。',
         '4. 调用一次 sync_now(include_outlook=<是否需要邮件>)。如果返回 busy，按 retry_after_ms 等待后重试一次；仍然 busy 就停下说明。',
         '5. 需要定时任务时，用 schedule_create 创建每日 09:00 的任务，prompt 使用下面这段「增量消化」原文。',
         '6. 最后给确认清单：来源、Outlook 起点、台账/证据/向量数量、邮件新增、失败项。任何失败都如实说明，不要编造数字。',
@@ -192,6 +191,15 @@ window.__ModuleLoader__.load({
       },
       details: { marginTop: 4 },
       summary: { fontSize: 12, color: MUTED, cursor: 'pointer', userSelect: 'none' },
+      modelRow: {
+        display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px',
+        borderRadius: 8, border: '1px solid ' + LINE,
+        background: 'var(--dsw-alias-bg-base, #fff)',
+      },
+      modelValue: {
+        fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace', fontSize: 13,
+        fontWeight: 600, color: TEXT, wordBreak: 'break-all',
+      },
     };
 
     function Card(props) {
@@ -209,28 +217,14 @@ window.__ModuleLoader__.load({
     function LlmForm(props) {
       const initial = props.initial;
       const [form, setForm] = useState(initial);
-      const [showDirect, setShowDirect] = useState(Boolean(initial.base_url));
       const [busy, setBusy] = useState(false);
       const [message, setMessage] = useState('');
 
-      useEffect(() => {
-        setForm(initial);
-        if (initial.base_url) setShowDirect(true);
-      }, [initial]);
+      useEffect(() => { setForm(initial); }, [initial]);
 
       const set = (key, value) => setForm(current => ({ ...current, [key]: value }));
-      const provider = props.providers.find(item => item.id === form.provider);
-      const models = provider ? provider.models : [];
 
       const save = async () => {
-        if (form.enabled && !form.model.trim()) {
-          setMessage('启用前请填写模型名。');
-          return;
-        }
-        if (form.enabled && !form.provider.trim() && !form.base_url.trim()) {
-          setMessage('启用前请填写 DSH provider，或填写直连 Base URL。');
-          return;
-        }
         if (form.threshold === '' || !Number.isFinite(Number(form.threshold))) {
           setMessage('自动晋级阈值需要 0–1 之间的数字。');
           return;
@@ -240,14 +234,9 @@ window.__ModuleLoader__.load({
         try {
           await props.onSave({
             enabled: form.enabled,
-            provider: form.provider.trim(),
-            model: form.model.trim(),
-            base_url: form.base_url.trim(),
             allowed_sources: form.allowDsh ? ['dsh'] : [],
             threshold: Number(form.threshold),
-            ...(form.apiKey.trim() ? { api_key: form.apiKey.trim() } : {}),
           });
-          setForm(current => ({ ...current, apiKey: '' }));
           setMessage('已保存。');
         } catch (error) {
           setMessage(error && error.message ? error.message : '保存失败。');
@@ -257,31 +246,19 @@ window.__ModuleLoader__.load({
       };
 
       return h('div', { style: S.form },
-        h('label', { style: { ...S.check, marginBottom: 14 } },
+        h('div', { style: S.modelRow },
+          h('span', { style: S.label }, '模型（跟随 DSH，不单独配置）'),
+          h('span', { style: S.modelValue }, form.modelLabel || 'DSH 暂未提供可用模型'),
+          h('span', { style: S.hint }, form.bridgeAvailable
+            ? '每次调用都读 DSH 当前的模型选择；换模型只改 DSH 设置。'
+            : '当前宿主没有接入模型（' + (form.bridgeReason || 'no_bridge') + '）：启用后消化会如实降级，规则与本地向量照常。')),
+
+        h('label', { style: { ...S.check, margin: '14px 0' } },
           h('input', {
             type: 'checkbox', checked: form.enabled,
             onChange: event => set('enabled', event.target.checked),
           }),
-          '启用 LLM 抽取（同步时用模型抽结论、实体和关系）'),
-
-        h('div', { style: S.row },
-          h('label', { style: S.field },
-            h('span', { style: S.label }, 'DSH provider'),
-            h('input', {
-              style: S.input, list: 'aimem-provider-list', value: form.provider,
-              placeholder: '如 openrouter / zai-coding-cn / dnova',
-              onChange: event => set('provider', event.target.value),
-            })),
-          h('label', { style: S.field },
-            h('span', { style: S.label }, '模型'),
-            h('input', {
-              style: S.input, list: 'aimem-model-list', value: form.model,
-              placeholder: '如 deepseek-chat',
-              onChange: event => set('model', event.target.value),
-            }))),
-
-        models.length ? h('div', { style: { ...S.hint, marginTop: -4, marginBottom: 10 } },
-          '该 provider 在 DSH 配置里的模型：' + models.join(' / ')) : null,
+          '启用 LLM 消化（同步时用当前模型抽结论、实体和关系）'),
 
         h('div', { style: S.row },
           h('label', { style: S.field },
@@ -298,41 +275,14 @@ window.__ModuleLoader__.load({
             '只允许 DSH 会话外发（推荐）')),
         form.allowDsh ? null : h('div', {
           style: { ...S.hint, marginTop: -6, marginBottom: 10 },
-        }, '未勾选 = 不允许任何来源外发，LLM 抽取不会调用模型。'),
-
-        h('details', {
-          style: S.details, open: showDirect,
-          onToggle: event => setShowDirect(event.currentTarget.open),
-        },
-        h('summary', { style: S.summary }, '高级：直连 OpenAI 兼容端点（provider 解析不到时用）'),
-        h('div', { style: { ...S.row, marginTop: 10 } },
-          h('label', { style: S.field },
-            h('span', { style: S.label }, 'Base URL'),
-            h('input', {
-              style: S.input, value: form.base_url, placeholder: 'https://…/v1',
-              onChange: event => set('base_url', event.target.value),
-            })),
-          h('label', { style: S.field },
-            h('span', { style: S.label }, form.has_api_key ? 'API Key（已保存，留空保持不变）' : 'API Key'),
-            h('input', {
-              style: S.input, type: 'password', value: form.apiKey, autoComplete: 'off',
-              placeholder: form.has_api_key ? '••••••••' : 'sk-…',
-              onChange: event => set('apiKey', event.target.value),
-            }))),
-        h('p', { style: S.note },
-          '密钥只写在本机 aimem 配置里，不返回给界面、不进对话。provider 能解析时优先用 DSH 注册表的地址与密钥。')),
+        }, '未勾选 = 不允许任何来源外发，LLM 消化不会调用模型。'),
 
         h('div', { style: { ...S.row, marginTop: 14, marginBottom: 0 } },
           h('button', {
             style: { ...S.primary, opacity: busy ? .6 : 1, cursor: busy ? 'default' : 'pointer' },
             disabled: busy, onClick: save,
           }, busy ? '保存中…' : '保存配置'),
-          message ? h('span', { style: { fontSize: 12, color: message.startsWith('已保存') ? MUTED : DANGER } }, message) : null),
-
-        h('datalist', { id: 'aimem-provider-list' },
-          props.providers.map(item => h('option', { key: item.id, value: item.id }))),
-        h('datalist', { id: 'aimem-model-list' },
-          models.map(name => h('option', { key: name, value: name }))));
+          message ? h('span', { style: { fontSize: 12, color: message.startsWith('已保存') ? MUTED : DANGER } }, message) : null));
     }
 
     function MemoryPanel(props) {
@@ -381,21 +331,21 @@ window.__ModuleLoader__.load({
       }, [api, status]);
 
       const llm = status && status.llm ? status.llm : {
-        enabled: false, provider: '', model: '', base_url: '', has_api_key: false,
-        allowed_sources: [], threshold: 0,
+        enabled: false, allowed_sources: [], threshold: 0,
+        model: { provider: '', model: '', label: '', source: 'dsh' },
+        bridge: { available: false, reason: 'not_injected' },
       };
-      const providers = status && Array.isArray(status.providers) ? status.providers : [];
+      const model = llm.model || {};
+      const bridge = llm.bridge || {};
       const initial = useMemo(() => ({
         enabled: Boolean(llm.enabled),
-        provider: llm.provider || '',
-        model: llm.model || '',
-        base_url: llm.base_url || '',
-        has_api_key: Boolean(llm.has_api_key),
         allowDsh: Array.isArray(llm.allowed_sources) && llm.allowed_sources.indexOf('dsh') >= 0,
         threshold: String(typeof llm.threshold === 'number' ? llm.threshold : 0),
-        apiKey: '',
-      }), [llm.enabled, llm.provider, llm.model, llm.base_url, llm.has_api_key,
-        JSON.stringify(llm.allowed_sources), llm.threshold]);
+        modelLabel: model.label || '',
+        bridgeAvailable: Boolean(bridge.available),
+        bridgeReason: bridge.reason || '',
+      }), [llm.enabled, JSON.stringify(llm.allowed_sources), llm.threshold,
+        model.label, bridge.available, bridge.reason]);
 
       if (loading && !status) {
         return h('div', { style: S.page }, h('div', { style: S.wrap },
@@ -445,8 +395,8 @@ window.__ModuleLoader__.load({
           h('section', { style: S.section },
             h('div', { style: S.sectionHead },
               h('h2', { style: S.h2 }, 'LLM 消化'),
-              h('span', { style: S.hint }, '留空即关闭；关闭时只跑规则与本地向量')),
-            status ? h(LlmForm, { initial, providers, onSave: saveLlm }) : null),
+              h('span', { style: S.hint }, '模型跟 DSH 走；关闭时只跑规则与本地向量')),
+            status ? h(LlmForm, { initial, onSave: saveLlm }) : null),
 
           h('section', { style: S.section },
             h('div', { style: S.sectionHead },

@@ -1,10 +1,8 @@
 """配置：默认 ~/.aimem，AIMEM_HOME 可覆盖；config.json 简单可读。
 
-LLM 配置走“DSH 供应商注册表”（通用，不绑死供应商）：
-- llm.provider 填 DSH 里的 provider 名（如 dnova / nova / openrouter），
-  运行时从 ~/.dsh 配置解析 baseURL / key / model，key 不落 aimem 配置；
-- 显式 llm.base_url + llm.api_key 优先（无 DSH 环境的机器直连）；
-- DSH 挂载 MCP 时经 env AIMEM_LLM_PROVIDER / AIMEM_LLM_MODEL 注入，优先级最高。
+LLM 不单独配置：模型跟 DSH 的当前选择走，插件用宿主 ctx.llm 调用，aimem 只
+保存“要不要消化 / 允许哪些来源外发 / 晋级阈值”这类偏好。aimem.config.llm 里不再
+有 provider / model / base_url / api_key（旧配置里的这几个键会被清除）。
 """
 from __future__ import annotations
 
@@ -62,10 +60,6 @@ class Config:
     })
     llm: dict = field(default_factory=lambda: {
         "enabled": False,
-        "provider": "",            # DSH provider 名，如 "dnova"；或显式 base_url+api_key
-        "base_url": "",
-        "api_key": "",
-        "model": "",
         "timeout_s": 90,
         "max_batch_chars": 6000,
         "allowed_sources": [],     # 仅明确列出的采集源可发送给抽取模型
@@ -74,8 +68,8 @@ class Config:
             "enabled": True,
             "exclude_sources": ["email_outlook", "generic_xlsx"],
         },
-        # 实体/关系抽取（封闭本体）。provider/model 留空则跟随上面的 llm.provider/model。
-        "extract_kg": {"enabled": True, "provider": "", "model": ""},
+        # 实体/关系抽取（封闭本体）。模型同样跟 DSH 当前选择，不单独指定。
+        "extract_kg": {"enabled": True},
     })
     preferences: dict = field(default_factory=lambda: {
         "enabled": True,             # 关闭后不生成偏好快照、不注入会话

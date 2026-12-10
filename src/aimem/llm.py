@@ -1,13 +1,13 @@
-"""LLM 调用层（仅用于提取与查询扩展）：OpenAI 兼容 chat/completions，零第三方依赖。
+"""LLM 调用层（仅用于提取、查询扩展与初筛）：零第三方依赖。
 
-配置解析（通用，不绑死供应商；优先级从高到低）：
-1) 环境变量 AIMEM_LLM_BASE_URL / AIMEM_LLM_API_KEY / AIMEM_LLM_MODEL / AIMEM_LLM_PROVIDER
-   -- DSH 挂载 MCP 时经 cordis.patch.yml 的 env 注入，换模型只改 DSH 配置；
-2) ~/.aimem/config.json 的 llm.base_url / llm.api_key（显式直连）；
-3) llm.provider（或 env AIMEM_LLM_PROVIDER）-> 读 DeepSeek Harness 供应商注册表：
-   ~/.dsh/profiles/*/cordis.patch.yml 与 ~/.dsh/*.yml 的 provider 块
-   （baseURL / apiKeyEnv / models）+ ~/.dsh/.credentials.yaml 的 key 值。
-   key 只在内存中使用，不写进 aimem 配置。
+模型归属 DSH，aimem 不单独配置模型，也不保存任何端点或密钥：
+1) 桥（首选）：DSH 插件在宿主进程里起一个 127.0.0.1 回环服务，用宿主自己的
+   ctx.llm 调当前选中的模型（provider/model 实时读 DSH 的模型选择）。子进程只拿到
+   本次启动的 URL 与随机 token（AIMEM_LLM_BRIDGE_URL / AIMEM_LLM_BRIDGE_TOKEN），
+   鉴权、路由、重试、配额全在 DSH 侧。
+2) 直连（仅在无桥的 CLI/测试环境）：env AIMEM_LLM_BASE_URL / AIMEM_LLM_API_KEY /
+   AIMEM_LLM_MODEL；或 env AIMEM_LLM_PROVIDER -> 读 DSH provider 注册表取地址与
+   apiKeyEnv（~/.dsh 的 yml + .credentials.yaml），key 只在内存中使用。
 
 任何失败抛 LLMError，调用方必须降级，规则管道不受影响。
 """
@@ -35,6 +35,53 @@ def clear_cache() -> None:
 def _dsh_home() -> Path:
     # A portable Harness keeps its profile outside the user home.
     return Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh")
+
+
+def _bridge(env=None) -> dict:
+    """本次进程的模型桥描述；没有桥返回空 dict。只认回环地址。"""
+    env = os.environ if env is None else env
+    url = (env.get("AIMEM_LLM_BRIDGE_URL") or "").strip().rstrip("/")
+    token = (env.get("AIMEM_LLM_BRIDGE_TOKEN") or "").strip()
+    if not url or not token:
+        return {}
+    if not (url.startswith("http://127.0.0.1:") or url.startswith("http://localhost:")):
+        return {}
+    return {"url": url, "token": token,
+            "provider": (env.get("AIMEM_LLM_PROVIDER") or "").strip(),
+            "model": (env.get("AIMEM_LLM_MODEL") or "").strip()}
+
+
+def _bridge_chat(ep: dict, messages: list, *, max_tokens: int,
+                 temperature: float, timeout_s: int) -> str:
+    """把一次补全转给宿主桥；宿主用 DSH 当前模型作答。"""
+    payload = {
+        "messages": [{"role": str(m.get("role") or "user"),
+                      "content": str(m.get("content") or "")} for m in messages],
+        "max_tokens": int(max_tokens),
+        "temperature": float(temperature),
+    }
+    req = urllib.request.Request(
+        ep["base_url"] + "/chat",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + ep["api_key"]},
+        method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=max(5, int(timeout_s))) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception as e:
+        raise LLMError("bridge_unavailable: %s" % str(e)[:200])
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        code = str((data or {}).get("error") or "") if isinstance(data, dict) else ""
+        raise LLMError("model_call_failed: %s" % (code[:120] or "no_result"))
+    actual = data.get("model")
+    if isinstance(actual, dict):
+        if actual.get("provider"):
+            ep["provider"] = str(actual["provider"])
+        if actual.get("model"):
+            ep["model"] = str(actual["model"])
+    return str(data.get("content") or "")
+
 
 
 def scan_provider_blocks(text: str) -> dict:
@@ -121,19 +168,28 @@ def _dsh_credentials() -> dict:
 def resolve(llm_cfg: dict, *, provider: str = None, model: str = None) -> dict:
     """解析出 {base_url, api_key, model}；解析不了抛 LLMError。结果带缓存。
 
-    provider/model 是单次调用的显式覆盖（“这次换别的模型”），优先级高于环境
-    变量与配置；只覆盖本次调用，不写回任何配置。
+    有模型桥时只用桥（模型跟 DSH 走），provider/model 仅作为一次调用的提示，
+    不写回任何配置；无桥时才走直连环境变量或 DSH provider 注册表。
     """
     llm_cfg = llm_cfg or {}
     env = os.environ
     want_provider = (provider or "").strip()
     want_model = (model or "").strip()
+    bridge = _bridge(env)
     ck = (llm_cfg.get("provider"), llm_cfg.get("base_url"), llm_cfg.get("api_key"),
           llm_cfg.get("model"), want_provider, want_model,
           env.get("AIMEM_LLM_PROVIDER"), env.get("AIMEM_LLM_BASE_URL"),
-          env.get("AIMEM_LLM_API_KEY"), env.get("AIMEM_LLM_MODEL"))
+          env.get("AIMEM_LLM_API_KEY"), env.get("AIMEM_LLM_MODEL"),
+          bridge.get("url"), bridge.get("token"))
     if ck in _CACHE:
         return _CACHE[ck]
+
+    if bridge:
+        out = {"bridge": True, "base_url": bridge["url"], "api_key": bridge["token"],
+               "provider": want_provider or bridge["provider"],
+               "model": want_model or bridge["model"] or "dsh"}
+        _CACHE[ck] = out
+        return out
 
     if want_provider:
         # 显式 provider 压过 env/config 的 base_url+key：仍走 DSH 注册表取地址与
@@ -174,10 +230,49 @@ def resolve(llm_cfg: dict, *, provider: str = None, model: str = None) -> dict:
     return out
 
 
+def bridge_status(timeout_s: int = 3) -> dict:
+    """桥的健康状态与宿主当前模型；没有桥返回 {}。只读，不触发模型调用。"""
+    ep = _bridge()
+    if not ep:
+        return {}
+    req = urllib.request.Request(
+        ep["url"] + "/status",
+        headers={"Authorization": "Bearer " + ep["token"]}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=max(2, int(timeout_s))) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return {"available": False, "reason": "unreachable"}
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return {"available": False, "reason": "rejected"}
+    model = data.get("model") if isinstance(data.get("model"), dict) else {}
+    return {"available": True,
+            "provider": str(model.get("provider") or ""),
+            "model": str(model.get("model") or ""),
+            "reason": str(data.get("reason") or "")}
+
+
+def model_tag(llm_cfg: dict, *, provider: str = None, model: str = None) -> str:
+    """本次调用会用的模型标识（"provider/model"），用于证据溯源与去重哈希。"""
+    try:
+        ep = resolve(llm_cfg) if provider is None and model is None \
+            else resolve(llm_cfg, provider=provider, model=model)
+    except LLMError:
+        return ""
+    name = str(ep.get("model") or "").strip()
+    route = str(ep.get("provider") or "").strip()
+    if route and name:
+        return route + "/" + name
+    return name or route or ""
+
+
 def chat(llm_cfg: dict, messages: list, *, max_tokens: int = 2000,
          temperature: float = 0.2, timeout_s: int = 90,
          provider: str = None, model: str = None) -> str:
     ep = resolve(llm_cfg, provider=provider, model=model)
+    if ep.get("bridge"):
+        return _bridge_chat(ep, messages, max_tokens=max_tokens,
+                            temperature=temperature, timeout_s=timeout_s)
     body = {"model": ep["model"], "messages": messages,
             "max_tokens": int(max_tokens), "temperature": float(temperature)}
     req = urllib.request.Request(

@@ -14,11 +14,11 @@ assets = here / 'build-assets'
 manifest = json.loads((here / 'package.json').read_bytes())
 version = re.search(r'__version__ = "([^"]+)"', (repo / 'src/aimem/__init__.py').read_text(encoding="utf-8"))[1]
 assert version == manifest['version']
-files = {p: here / p for p in ('package.json', 'index.js', 'client.cjs', 'aimem-admin.js', 'plugin_runtime.py', 'sync_receipt.py', 'embedding_runtime.py', 'cordis.patch.yml', 'icon.svg', 'README.md')}
+files = {p: here / p for p in ('package.json', 'index.js', 'client.cjs', 'aimem-admin.js', 'aimem-llm-bridge.js', 'plugin_runtime.py', 'sync_receipt.py', 'embedding_runtime.py', 'cordis.patch.yml', 'icon.svg', 'README.md')}
 if (here / 'THIRD-PARTY.md').is_file():
     files['THIRD-PARTY.md'] = here / 'THIRD-PARTY.md'
 files['LICENSE'] = repo / 'LICENSE'
-for required_local in ('aimem-admin.js',):
+for required_local in ('aimem-admin.js', 'aimem-llm-bridge.js'):
     assert files[required_local].is_file(), files[required_local]
 index_src = (here / 'index.js').read_text(encoding='utf-8')
 for imp in re.findall(r"""from\s+['"]\./([^'"]+)['"]""", index_src):
