@@ -5,7 +5,9 @@ import warnings
 
 warnings.filterwarnings("ignore", category=SyntaxWarning, message=r"invalid escape sequence")
 
+import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -29,7 +31,12 @@ from aimem.sync_lock import SyncBusy, sync_lock
 
 def load_local() -> tuple[Config, bool]:
     cfg = Config.load()
-    prepared = (cfg.home / "config.json").is_file()
+    # A config.json written only for LLM settings is not a source authorization.
+    try:
+        raw = json.loads((cfg.home / "config.json").read_text(encoding="utf-8"))
+    except Exception:
+        raw = {}
+    prepared = isinstance(raw, dict) and isinstance(raw.get("sources"), dict)
     if not prepared:
         cfg.sources = {"dsh": str(Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh") / "sessions")}
     # The legacy CLI setting is not a plugin sync grant. This override is
@@ -850,6 +857,236 @@ class LocalApi(Api):
         return out
 
 
+ADMIN_SOURCES = (
+    "dsh", "claude_code", "codex", "kiro", "qoder", "qoder_cn",
+    "vscode_copilot", "metabuddy", "copilot_cli",
+)
+
+
+def _admin_readonly_conn(db_path: Path):
+    """Open the ledger without creating it or taking a write lock."""
+    return sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+
+
+def _admin_count(conn, sql: str, params: tuple = ()) -> int:
+    try:
+        row = conn.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return 0
+
+
+def admin_status() -> dict:
+    """Read-only panel snapshot: ledger, vectors, mail grant, last run, LLM config."""
+    from aimem.llm import dsh_providers
+
+    cfg = Config.load()
+    home = cfg.home
+    db_path = Path(cfg.db_path)
+    status: dict = {
+        "ok": True, "version": "0.1.23", "home": str(home), "db": db_path.is_file(),
+        "memories": {}, "active": 0, "candidates": 0, "evidence": 0,
+        "embedded_active": 0, "embedding_model": "", "conflicts": 0,
+        "last_success_at": None, "last_attempt_at": None, "last_error": None,
+        "sources": sorted(cfg.sources or {}), "sync_days": int((cfg.email or {}).get("sync_days", 3) or 3),
+        "outlook": {"enabled": False, "folders": 0, "history_from": None},
+        "llm": {"enabled": False, "provider": "", "model": "", "base_url": "",
+                "has_api_key": False, "allowed_sources": [],
+                "threshold": float(cfg.auto_promote_threshold or 0.0)},
+        "providers": [], "embedding": {"provider": "local-bge", "ready": False},
+    }
+    try:
+        email = cfg.email or {}
+        folders = _local_outlook_grant(email)
+        status["outlook"] = {
+            "enabled": _outlook_access(email),
+            "folders": len(folders),
+            "history_from": email.get("plugin_outlook_history_from") or None,
+        }
+        llm = cfg.llm or {}
+        status["llm"] = {
+            "enabled": llm.get("enabled") is True,
+            "provider": str(llm.get("provider") or ""),
+            "model": str(llm.get("model") or ""),
+            "base_url": str(llm.get("base_url") or ""),
+            "has_api_key": bool(llm.get("api_key")),
+            "allowed_sources": [x for x in (llm.get("allowed_sources") or []) if isinstance(x, str)],
+            "threshold": float(cfg.auto_promote_threshold or 0.0),
+        }
+        status["sources"] = sorted((cfg.sources or {}).keys())
+    except Exception:
+        pass
+    try:
+        for name, info in dsh_providers().items():
+            status["providers"].append({
+                "id": name,
+                "models": [m for m in (info.get("models") or []) if isinstance(m, str)][:60],
+            })
+        status["providers"].sort(key=lambda item: item["id"])
+    except Exception:
+        status["providers"] = []
+    if not db_path.is_file():
+        return status
+    try:
+        conn = _admin_readonly_conn(db_path)
+        try:
+            if _table_exists(conn, "memory"):
+                for name, count in conn.execute(
+                        "SELECT status, COUNT(*) FROM memory GROUP BY status").fetchall():
+                    status["memories"][str(name)] = int(count)
+                status["active"] = int(status["memories"].get("active", 0))
+                status["candidates"] = int(status["memories"].get("candidate", 0))
+            status["evidence"] = _admin_count(conn, "SELECT COUNT(*) FROM evidence")
+            if _table_exists(conn, "memory_embedding"):
+                status["embedded_active"] = _admin_count(
+                    conn,
+                    "SELECT COUNT(*) FROM memory_embedding e JOIN memory m"
+                    " ON m.memory_id = e.memory_id WHERE m.status='active'")
+                row = conn.execute(
+                    "SELECT model FROM memory_embedding WHERE model IS NOT NULL LIMIT 1").fetchone()
+                if row and row[0]:
+                    status["embedding_model"] = str(row[0])
+            status["conflicts"] = _admin_count(
+                conn, "SELECT COUNT(*) FROM conflict WHERE resolved=0")
+            if _table_exists(conn, "plugin_sync_receipt"):
+                row = conn.execute(
+                    "SELECT last_success_at, last_attempt_at, last_error"
+                    " FROM plugin_sync_receipt WHERE id=1").fetchone()
+                if row:
+                    status["last_success_at"], status["last_attempt_at"], status["last_error"] = row
+            status["embedding"]["ready"] = bool(status["embedding_model"])
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        status["db"] = False
+    return status
+
+
+def _admin_text(value, limit: int):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if len(value) > limit or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return None
+    return value
+
+
+def _read_config_data(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_config_data(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def admin_set_llm(payload) -> dict:
+    """Patch only the LLM digest block plus the promotion threshold, without materializing defaults."""
+    if not isinstance(payload, dict) or not payload:
+        return {"ok": False, "error": "invalid_request"}
+    unknown = set(payload) - {"enabled", "provider", "model", "base_url", "api_key",
+                               "allowed_sources", "threshold"}
+    if unknown:
+        return {"ok": False, "error": "invalid_request", "fields": sorted(unknown)}
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return {"ok": False, "error": "invalid_request", "field": "enabled"}
+
+    def optional_text(name: str, limit: int):
+        if name not in payload:
+            return None
+        value = _admin_text(payload.get(name, ""), limit)
+        if value is None:
+            raise ValueError(name)
+        return value
+
+    try:
+        provider = optional_text("provider", 64)
+        model = optional_text("model", 128)
+        base_url = optional_text("base_url", 300)
+        api_key = optional_text("api_key", 300)
+    except ValueError as exc:
+        return {"ok": False, "error": "invalid_request", "field": str(exc)}
+    if base_url and not base_url.startswith(("http://", "https://")):
+        return {"ok": False, "error": "invalid_request", "field": "base_url"}
+    sources = payload.get("allowed_sources", None)
+    if sources is not None:
+        if not isinstance(sources, list) or len(sources) > 8:
+            return {"ok": False, "error": "invalid_request", "field": "allowed_sources"}
+        if not all(isinstance(item, str) and item in ADMIN_SOURCES for item in sources):
+            return {"ok": False, "error": "unsupported_source"}
+        sources = list(dict.fromkeys(sources))
+    threshold = payload.get("threshold", None)
+    if threshold is not None:
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            return {"ok": False, "error": "invalid_request", "field": "threshold"}
+        threshold = float(threshold)
+        if not (0.0 <= threshold <= 1.0):
+            return {"ok": False, "error": "invalid_request", "field": "threshold"}
+
+    home = Config().home
+    path = home / "config.json"
+    with writer_lock(home):
+        data = _read_config_data(path)
+        llm = data.get("llm")
+        llm = dict(llm) if isinstance(llm, dict) else {}
+        effective_provider = provider if provider is not None else str(llm.get("provider") or "")
+        effective_model = model if model is not None else str(llm.get("model") or "")
+        effective_base = base_url if base_url is not None else str(llm.get("base_url") or "")
+        if enabled and not effective_model:
+            return {"ok": False, "error": "provider_and_model_required"}
+        if enabled and not (effective_provider or effective_base):
+            return {"ok": False, "error": "provider_or_base_url_required"}
+        llm["enabled"] = enabled
+        if provider is not None:
+            llm["provider"] = provider
+        if model is not None:
+            llm["model"] = model
+        if base_url is not None:
+            llm["base_url"] = base_url
+        if api_key is not None:
+            llm["api_key"] = api_key
+        if sources is not None:
+            llm["allowed_sources"] = sources
+        data["llm"] = llm
+        if threshold is not None:
+            data["auto_promote_threshold"] = threshold
+        _write_config_data(path, data)
+        return {"ok": True, "llm": {
+            "enabled": bool(llm.get("enabled")),
+            "provider": llm.get("provider", ""),
+            "model": llm.get("model", ""),
+            "base_url": llm.get("base_url", ""),
+            "has_api_key": bool(llm.get("api_key")),
+            "allowed_sources": llm.get("allowed_sources") or [],
+            "threshold": float(data.get("auto_promote_threshold") or 0.0),
+        }}
+
+def admin_main(argv: list[str]) -> int:
+    _ensure_utf8()
+    action = argv[0] if argv else ""
+    try:
+        if action == "admin-status":
+            payload = admin_status()
+        elif action == "admin-set-llm":
+            raw = sys.stdin.read(1_000_000)
+            payload = admin_set_llm(json.loads(raw))
+        else:
+            payload = {"ok": False, "error": "unknown_action"}
+    except Exception as exc:
+        payload = {"ok": False, "error": type(exc).__name__}
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
 def create_server(api: LocalApi | None = None):
     api = api or LocalApi()
     # Digested Outlook evidence is recallable alongside local conversation/document evidence;
@@ -883,6 +1120,32 @@ def create_server(api: LocalApi | None = None):
             return setup_sources(sources, outlook_sync, outlook_folder, outlook_access=outlook_access)
         except (OSError, RuntimeError) as exc:
             return {"status": "failed", "error_type": type(exc).__name__}
+
+    @server.tool(name="configure_llm")
+    def tool_configure_llm(enabled: bool, provider: str = "", model: str = "",
+                           allowed_sources: list[str] | None = None,
+                           auto_promote_threshold: float | None = None) -> dict:
+        """Enable, disable, or retarget the LLM digestion model. Call only after the user explicitly
+        chose this in the current conversation; never turn it on by inference.
+        provider is a DSH provider id (for example deepseek-account or zai-coding-cn), model is the
+        model id under it. allowed_sources limits which collected sources may be sent out; recommend
+        ["dsh"] and never add email or generic xlsx. Omit allowed_sources to keep the current list.
+        auto_promote_threshold is 0..1; omit to keep the current value. The API key stays in DSH,
+        never in aimem config."""
+        _record_mcp_activity()
+        payload = {"enabled": enabled}
+        if provider:
+            payload["provider"] = provider
+        if model:
+            payload["model"] = model
+        if allowed_sources is not None:
+            payload["allowed_sources"] = allowed_sources
+        if auto_promote_threshold is not None:
+            payload["threshold"] = auto_promote_threshold
+        try:
+            return admin_set_llm(payload)
+        except (OSError, RuntimeError) as exc:
+            return {"ok": False, "error": type(exc).__name__}
 
     @server.tool(name="sync_now")
     def tool_sync(provider: str = "", model: str = "", include_outlook: bool = False) -> dict:
@@ -962,6 +1225,8 @@ if __name__ == "__main__":
 
         _ensure_utf8()
         raise SystemExit(documents_main(sys.argv[2:]))
+    if sys.argv[1:2] in (["admin-status"], ["admin-set-llm"]):
+        raise SystemExit(admin_main(sys.argv[1:]))
     if sys.argv[1:2] == ["outlook"]:
         from argparse import ArgumentParser
         from aimem.email.local_setup import add_actions, run_command

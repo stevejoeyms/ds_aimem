@@ -33,7 +33,8 @@ def clear_cache() -> None:
 
 
 def _dsh_home() -> Path:
-    return Path.home() / ".dsh"
+    # A portable Harness keeps its profile outside the user home.
+    return Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh")
 
 
 def scan_provider_blocks(text: str) -> dict:

@@ -807,5 +807,89 @@ class PluginRuntimeVNextTest(unittest.TestCase):
             embedding_runtime._JOB_HANDLE = prev_job
 
 
+class AdminConfigTest(unittest.TestCase):
+    def test_status_missing_db_is_read_only(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"AIMEM_HOME": tmp, "DSH_HOME": tmp}):
+                status = plugin_runtime.admin_status()
+            self.assertTrue(status["ok"])
+            self.assertFalse(status["db"])
+            self.assertEqual(status["active"], 0)
+            self.assertFalse((Path(tmp) / "memory.db").exists())
+
+    def test_set_llm_validates_and_persists_only_llm(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"AIMEM_HOME": tmp, "DSH_HOME": tmp}
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                    plugin_runtime, "writer_lock", lambda home: nullcontext()):
+                cases = [
+                    ({"enabled": True, "provider": "", "model": "m"}, "provider_or_base_url_required"),
+                    ({"enabled": True, "provider": "p", "model": ""}, "provider_and_model_required"),
+                    ({"enabled": True, "provider": "p", "model": "m", "allowed_sources": ["email"]}, "unsupported_source"),
+                    ({"enabled": True, "provider": "p", "model": "m", "threshold": 1.5}, "invalid_request"),
+                    ({"enabled": "yes", "provider": "p", "model": "m"}, "invalid_request"),
+                ]
+                for payload, error in cases:
+                    self.assertEqual(plugin_runtime.admin_set_llm(payload)["error"], error)
+
+                saved = plugin_runtime.admin_set_llm({
+                    "enabled": True,
+                    "provider": "openrouter",
+                    "model": "deepseek/deepseek-chat",
+                    "base_url": "https://openrouter.ai/api/v1",
+                    "api_key": "sk-test-secret",
+                    "allowed_sources": ["dsh"],
+                    "threshold": 0.7,
+                })
+                self.assertTrue(saved["ok"])
+                self.assertTrue(saved["llm"]["has_api_key"])
+                cfg = Config.load()
+                self.assertEqual(cfg.llm["provider"], "openrouter")
+                self.assertEqual(cfg.llm["allowed_sources"], ["dsh"])
+                self.assertEqual(cfg.auto_promote_threshold, 0.7)
+                raw = json.loads((Path(tmp) / "config.json").read_text(encoding="utf-8"))
+                self.assertEqual(set(raw), {"llm", "auto_promote_threshold"})
+                self.assertNotIn("sources", raw)
+                local, prepared = plugin_runtime.load_local()
+                self.assertFalse(prepared)
+                self.assertEqual(sorted(local.sources), ["dsh"])
+                # A payload without base_url keeps the configured endpoint.
+                again = plugin_runtime.admin_set_llm({
+                    "enabled": True, "provider": "openrouter", "model": "another-model",
+                })
+                self.assertTrue(again["ok"])
+                self.assertEqual(Config.load().llm["base_url"], "https://openrouter.ai/api/v1")
+                self.assertEqual(Config.load().llm["api_key"], "sk-test-secret")
+                status = plugin_runtime.admin_status()
+                self.assertTrue(status["llm"]["has_api_key"])
+                self.assertNotIn("sk-test-secret", json.dumps(status, ensure_ascii=False))
+
+    def test_status_does_not_write_receipt(self):
+        from aimem.db import connect, init_db
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"AIMEM_HOME": tmp, "DSH_HOME": tmp}):
+                cfg = Config.load()
+                conn = connect(cfg.db_path)
+                init_db(conn)
+                conn.execute(
+                    "INSERT INTO memory(memory_id, predicate, value, status, source_type, recorded_at)"
+                    " VALUES('m1','p','v','active','dsh','2026-01-01')")
+                conn.commit()
+                conn.close()
+                before = cfg.db_path.stat().st_mtime_ns
+                first = plugin_runtime.admin_status()
+                second = plugin_runtime.admin_status()
+                after = cfg.db_path.stat().st_mtime_ns
+            self.assertEqual(first["active"], 1)
+            self.assertEqual(second["active"], 1)
+            self.assertEqual(before, after)
+            self.assertFalse((Path(tmp) / "dsh-plugin.lock").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

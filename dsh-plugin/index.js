@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { createDocumentRunner, documentService } from './document-panel-host.js'
+import { adminService, createAdminRunner } from './aimem-admin.js'
 
 export const name = 'aimem-memory'
 export const inject = ['tools', 'systemPrompt']
@@ -66,7 +66,7 @@ export async function apply(ctx) {
   const fiber = ctx.plugin(bridge, launchOptions())
   await fiber.await()
   const protocol = await import(pathToFileURL(resolveBridge(process.env, '@deepseek-ai/dsh-typert-protocol')).href)
-  await ctx.plugin(documentService(protocol, createDocumentRunner(launchOptions))).await()
+  await ctx.plugin(adminService(protocol, createAdminRunner(launchOptions))).await()
   // Re-read every assembly: a revoked or emptied snapshot stops injecting, and a
   // temporary instruction never lands here because it never enters the ledger.
   if (ctx.systemPrompt?.context) {

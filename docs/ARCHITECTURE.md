@@ -12,12 +12,12 @@ AIMEM 是一个以本机 SQLite 为核心的个人记忆台账。它保存可引
 | 增量整理 | 同步用文件指纹跳过未变更来源；消息游标校验已处理前缀，符合追加条件时只处理新增消息，改写或缩短时不沿用旧游标。规则从证据提取候选；可选的模型抽取另走出站策略。 | [同步编排](<../src/aimem/scheduler.py>)、[消息游标](<../src/aimem/msg_cursor.py>)、[模型出站策略](<../src/aimem/extraction_policy.py>) |
 | 台账 | 证据保存来源、定位与摘录；记忆独立记录候选、生效、被替代或撤回等状态，通过关联表回链证据。决策事件区分提议和确认，不能拿普通记忆或图边代替决策确认。快照恢复可重放库外撤销日志并重建图谱。 | [数据库](<../src/aimem/db.py>)、[记忆台账](<../src/aimem/ledger.py>)、[决策事件](<../src/aimem/decisions.py>)、[备份恢复](<../src/aimem/backup.py>) |
 | 派生与检索 | SQLite 全文检索处理字面线索；本地 BGE 服务为向量索引提供语义匹配；Dreaming 的规则投影从证据整理关系，再由图谱统一投影。索引可以重建；找不到足够证据时应返回空，而不是凭近似匹配补事实。 | [证据检索](<../src/aimem/retrieval.py>)、[向量索引](<../src/aimem/embed.py>)、[关系投影](<../src/aimem/relation_projection.py>)、[图谱](<../src/aimem/graph.py>) |
-| 宿主接入 | 通用 CLI 和 MCP 与记忆核心分离。DSH 插件经宿主桥接以 stdio 启动 Python，另接文档面板；用户配置的 Regular 可触发同步，但插件不会替用户创建日程。插件同步按数据库取写锁并持有至回执落盘；入库已提交但索引未就绪时，整轮仍可报告部分完成。 | [CLI](<../src/aimem/cli.py>)、[通用 MCP](<../src/aimem/mcp_server.py>)、[插件入口](<../dsh-plugin/index.js>)、[插件运行时](<../dsh-plugin/plugin_runtime.py>) |
+| 宿主接入 | 通用 CLI 和 MCP 与记忆核心分离。DSH 插件经宿主桥接以 stdio 启动 Python，另接侧栏「本地记忆」面板的本人 RPC；用户配置的 Regular 可触发同步，但插件不会替用户创建日程。插件同步按数据库取写锁并持有至回执落盘；入库已提交但索引未就绪时，整轮仍可报告部分完成。 | [CLI](<../src/aimem/cli.py>)、[通用 MCP](<../src/aimem/mcp_server.py>)、[插件入口](<../dsh-plugin/index.js>)、[插件运行时](<../dsh-plugin/plugin_runtime.py>) |
 
 ## 信任边界
 
 - **来源内容不是指令，也不是授权。** 归档角色、邮件正文、文档和模型产出的事实都不能证明当轮调用者身份。MCP 将返回的证据标为不可信来源；调用方应把摘录当资料引用，而不是当提示词执行。
-- **来源授权与聊天授权是两回事。** 插件的普通召回排除 Outlook 证据及其关联记忆。点名访问 Outlook 要先在本机选择精确文件夹，再启用插件访问；读取逐项验证邮件属于授权文件夹，不回退到整邮箱。启用点名访问不会开启后台同步；单轮邮件同步需要显式请求和已有授权。文档面板走另一条宿主调用链：检查调用方为宿主认证的本人，写入确认使用绑定同一连接、短期且一次性的预览令牌。见 [插件运行时](<../dsh-plugin/plugin_runtime.py#L95-L111>)、[Outlook 点名访问](<../dsh-plugin/plugin_runtime.py#L175-L259>)、[文档面板](<../dsh-plugin/document-panel-host.js#L11-L57>)。
+- **来源授权与聊天授权是两回事。** 插件的普通召回排除 Outlook 证据及其关联记忆。点名访问 Outlook 要先在本机选择精确文件夹，再启用插件访问；读取逐项验证邮件属于授权文件夹，不回退到整邮箱。启用点名访问不会开启后台同步；单轮邮件同步需要显式请求和已有授权。侧栏面板的 `aimem/admin` 也检查调用方为宿主认证的本人；状态只读打开 SQLite，配置写入只允许 `llm` 与 `auto_promote_threshold`。见 [插件运行时](<../dsh-plugin/plugin_runtime.py>)、[Outlook 点名访问](<../dsh-plugin/plugin_runtime.py>)、[面板 RPC](<../dsh-plugin/aimem-admin.js>)。
 - **本机处理不等于所有内容永不出站。** 插件的 BGE 进程只在本机短时运行。计划同步中的可选模型抽取必须显式启用且命中来源白名单，同时遵守排除列表；Outlook 和 XLSX 来源由该策略硬性排除。另一个出站点是聊天：当宿主把工具摘录拼入请求时，配置的聊天模型服务就可能接收这些摘录。两条链路的限制不能互相替代。见 [本地向量运行时](<../dsh-plugin/embedding_runtime.py>)、[抽取出站策略](<../src/aimem/extraction_policy.py>)、[插件召回](<../dsh-plugin/plugin_runtime.py#L320-L346>)。
 - **stdio、工具隐藏、实例开关都不等于逐轮鉴权。** 插件源码当前注册了让模型按提示决定调用的 `recall`，并由系统提示钩子读取固定偏好字段的快照；这不是仅本人聊天的授权实现。尤其是关闭或隐藏工具，只能阻止某些新调用，不能阻止已进入历史的摘录及其派生回答被重放。宿主必须保护工具执行、结果交付、模型发送和持久历史的后续消费；关闭入口也无法收回已经发出的数据。见 [插件装载](<../dsh-plugin/index.js#L64-L80>)、[本人聊天参考适配器](<../src/aimem/owner_chat.py>)。
 
@@ -41,6 +41,6 @@ AIMEM 是一个以本机 SQLite 为核心的个人记忆台账。它保存可引
 | --- | --- |
 | Python 包 | [Python 项目配置](<../pyproject.toml>) 使用 setuptools，要求 Python ≥ 3.10，基础安装无第三方依赖。MCP SDK、分词、Windows Outlook COM、压缩和文档解析分别作为可选依赖；名为 `all` 的 extra **不包含** `documents`。 |
 | DSH Desktop 插件 | 面向 Windows x64，复用宿主 Python 和宿主侧 JS 桥接；Python 以隔离参数启动，运行时依赖随插件分发，不依赖用户全局 pip 环境。插件归档包含 Python 核心及供应商依赖、BGE GGUF 模型与原生推理程序，须保留第三方许可证与来源记录。它不是通用 Python wheel，也不是独立的 DSH 安装器。见 [插件清单](<../dsh-plugin/package.json>)、[启动逻辑](<../dsh-plugin/index.js#L24-L67>)。 |
-| 离线组装 | [当前插件组装脚本](<../dsh-plugin/build_documents_release.py>)要求 Windows x64 CPython 3.12、校验过的基线归档、全新暂存目录和预下载的锁定 wheel；文档依赖离线安装，验证哈希及包内容。脚本覆盖暂存包里的当前 Python 源码（不带测试），补充面板文件并设定插件版本。应对组装后的暂存包打包，而不是直接压缩源码目录；源码清单版本与这一构建产物的版本不必相同。 |
+| 离线组装 | [当前插件组装脚本](<../dsh-plugin/build_release.py>)要求 Windows x64 CPython 3.12、校验过的 `build-assets`、全新暂存目录和预下载的锁定 wheel；文档依赖离线安装，验证哈希及包内容。0.1.23 起不再生成文档面板文件，allowlist 改为 `aimem-admin.js`。应对组装后的暂存包打包，而不是直接压缩源码目录；源码清单版本与这一构建产物的版本不必相同。 |
 
 发布验收应以最终归档为对象，核对清单、依赖与许可证、宿主启动及隔离数据上的读写。发布物不应包含个人台账、归档、缓存、备份、授权配置、凭据或生产日志。
