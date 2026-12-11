@@ -30,6 +30,8 @@ DOC_SOURCES = {"generic_md", "generic_xlsx"}
 # （决策随时间自然共存，不算矛盾）；每组限对数防止 O(n^2) 爆表。
 SINGLE_VALUE_PREDICATES = ("身份",)
 MAX_CONFLICT_PAIRS_PER_GROUP = 10
+# 模型自报置信度达到这条线的事实，由 sync 收尾直接晋级；digest 复用同一常量。
+LLM_AUTO_PROMOTE = 0.9
 
 
 def decision_projects(cfg):
@@ -408,6 +410,22 @@ def _decision_counts():
     return dict.fromkeys(("inserted", "blocked", "unchanged", "affected_issues"), 0)
 
 
+def promote_llm_candidates(conn, *, now: str | None = None) -> int:
+    """把高置信的模型候选晋级为 active；每次 sync 都跑，幂等且可补历史。
+
+    插件路径从不调用 digest()，没有这一步，llm:* 候选会永远不可召回。
+    只动 llm:% 且 >= LLM_AUTO_PROMOTE 的候选，不碰规则/邮件/文档候选。
+    """
+    now = now or now_iso()
+    cur = conn.execute(
+        "UPDATE memory SET status='active', valid_from=COALESCE(valid_from, ?),"
+        " updated_at=? WHERE status='candidate' AND source_type LIKE 'llm:%'"
+        " AND COALESCE(confidence, 0) >= ?",
+        (now, now, LLM_AUTO_PROMOTE))
+    conn.commit()
+    return cur.rowcount
+
+
 def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
     cfg = cfg or Config.load()
     conn = connect(cfg.db_path)
@@ -520,6 +538,10 @@ def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
             summary["llm"] = {"status": "failed", "error": str(e)[:200]}
     conn.commit()
 
+    # 模型事实写入时是 candidate；DSH 插件不跑 digest()，所以在每次 sync
+    # 收尾补一次幂等晋级（也补上升级前卡住的候选）。
+    summary["promoted"] = promote_llm_candidates(conn)
+
     # 邮件增量（失败不影响 sync 结果）
     try:
         summary["email"] = _sync_email(cfg, store)
@@ -608,8 +630,8 @@ def digest(cfg: Config = None) -> dict:
     cur = conn.execute(
         "UPDATE memory SET status='active', valid_from=COALESCE(valid_from, ?),"
         " updated_at=? WHERE status='candidate'"
-        " AND (source_type NOT LIKE 'llm:%' OR COALESCE(confidence, 0) >= 0.9)",
-        (now, now))
+        " AND (source_type NOT LIKE 'llm:%' OR COALESCE(confidence, 0) >= ?)",
+        (now, now, LLM_AUTO_PROMOTE))
     promoted = cur.rowcount
     conn.commit()
 

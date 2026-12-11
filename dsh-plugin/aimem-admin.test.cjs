@@ -35,6 +35,7 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
       { action: 'saveLlm', payload: { enabled: 'yes' } },
       { action: 'saveLlm', payload: { enabled: true, allowed_sources: ['email'] } },
       { action: 'saveLlm', payload: { enabled: true, threshold: 3 } },
+      { action: 'saveLlm', payload: { enabled: true, threshold: 0.7 } },
       { action: 'saveLlm', payload: { enabled: true, provider: 'deepseek-account' } },
       { action: 'saveLlm', payload: { enabled: true, model: 'deepseek-flash' } },
       { action: 'saveLlm', payload: { enabled: true, model: { provider: '', model: 'deepseek-flash' } } },
@@ -105,15 +106,15 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
     const run = mod.createAdminRunner(launch);
     const status = await run('status', undefined, signal);
     assert.equal(status.ok, true);
-    assert.equal(status.version, '0.1.25');
+    assert.equal(status.version, '0.1.26');
     assert.deepEqual(Object.keys(status.llm).sort(),
-      ['allowed_sources', 'bridge', 'default', 'enabled', 'model', 'threshold']);
+      ['allowed_sources', 'bridge', 'default', 'enabled', 'model']);
     const written = await run('saveLlm', {
-      enabled: true, allowed_sources: ['dsh'], threshold: 0.7,
+      enabled: true, allowed_sources: ['dsh'],
     }, signal);
     assert.equal(written.ok, true);
     assert.equal(written.llm.enabled, true);
-    assert.equal(written.llm.threshold, 0.7);
+    assert.equal(Object.hasOwn(written.llm, 'threshold'), false);
     assert.deepEqual(Array.from(written.llm.allowed_sources), ['dsh']);
     assert.equal(written.llm.model.source, 'dsh');
     assert.equal(Object.hasOwn(written.llm, 'has_api_key'), false);

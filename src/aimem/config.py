@@ -2,8 +2,8 @@
 
 LLM 模型来自 DSH 的模型目录：llm.provider / llm.model 是可选的 pin（两个都有才
 生效），不写就跟随 DSH 当前选择。插件用宿主 ctx.llm 调用，aimem 只保存“要不要
-消化 / 允许哪些来源外发 / 晋级阈值”这类偏好；base_url / api_key 永不允许，旧配置
-里的这两个键会被清除。
+消化 / 允许哪些来源外发”这类偏好；auto_promote_threshold 只是核心/CLI 的配置文件项，
+面板和 MCP 不再暴露。base_url / api_key 永不允许，旧配置里的这两个键会被清除。
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ class Config:
     home: Path = field(default_factory=default_home)
     db_path: Path = None  # type: ignore[assignment]
     tokenizer: str = "auto"                # auto -> jieba 可用则用，否则 bigram
-    auto_promote_threshold: float = 0.0    # 0 = 全自动生效（社区实践；要人审闸门就调高）
+    auto_promote_threshold: float = 0.0    # 0 = 全自动生效；仅配置文件/CLI，面板不再写
     email_auto_promote: bool = True
     max_body_chars: int = 8000
     sources: dict = field(default_factory=lambda: {

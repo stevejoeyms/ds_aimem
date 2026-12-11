@@ -1,9 +1,11 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from aimem import scheduler
 from aimem.config import Config
-from aimem.db import connect
+from aimem.db import connect, init_db
 from aimem.scheduler import sync
 from aimem.ledger import MemoryStore
 
@@ -26,6 +28,75 @@ def make_cfg(tmp):
 
 
 class SyncTest(unittest.TestCase):
+    def test_sync_promotes_confident_llm_candidates_only(self):
+        tmp = tempfile.mkdtemp()
+        cfg = make_cfg(tmp)
+        cfg.sources = {}
+        conn = connect(cfg.db_path)
+        init_db(conn)
+        store = MemoryStore(conn)
+        store.add_memory(predicate="事实", value="高置信事实", status="candidate",
+                         confidence=0.95, source_type="llm:test/model")
+        store.add_memory(predicate="事实", value="边界事实", status="candidate",
+                         confidence=0.9, source_type="llm:test/model")
+        store.add_memory(predicate="事实", value="低置信事实", status="candidate",
+                         confidence=0.89, source_type="llm:test/model")
+        store.add_memory(predicate="事实", value="被驳回事实", status="rejected",
+                         confidence=0.99, source_type="llm:test/model")
+        store.add_memory(predicate="事实", value="被撤回事实", status="retracted",
+                         confidence=0.99, source_type="llm:test/model")
+        store.add_memory(predicate="决策", value="规则候选", status="candidate",
+                         confidence=0.6, source_type="dsh")
+        store.add_memory(predicate="事实", value="非模型高置信", status="candidate",
+                         confidence=0.99, source_type="dsh")
+        conn.commit()
+
+        first = sync(cfg)
+        self.assertEqual(first["promoted"], 2)
+        rows = {r["value"]: dict(r) for r in conn.execute(
+            "SELECT value, status, valid_from FROM memory")}
+        self.assertEqual(rows["高置信事实"]["status"], "active")
+        self.assertEqual(rows["边界事实"]["status"], "active")
+        self.assertIsNotNone(rows["高置信事实"]["valid_from"])
+        self.assertEqual(rows["低置信事实"]["status"], "candidate")
+        self.assertEqual(rows["被驳回事实"]["status"], "rejected")
+        self.assertEqual(rows["被撤回事实"]["status"], "retracted")
+        self.assertEqual(rows["规则候选"]["status"], "candidate")
+        # A non-LLM candidate above the boundary must not be touched by sync.
+        self.assertEqual(rows["非模型高置信"]["status"], "candidate")
+        self.assertEqual(first["counts"]["active"], 2)
+        self.assertEqual(first["counts"]["candidate"], 3)
+        second = sync(cfg)
+        self.assertEqual(second["promoted"], 0)
+        conn.close()
+
+    def test_sync_promotes_facts_created_in_the_same_run(self):
+        tmp = tempfile.mkdtemp()
+        cfg = make_cfg(tmp)
+        cfg.llm = {"enabled": True, "allowed_sources": ["dsh"]}
+        seen = {}
+
+        def fake_pool(cfg_arg, tasks):
+            seen["tasks"] = len(tasks)
+            conn = connect(cfg_arg.db_path)
+            try:
+                MemoryStore(conn).add_memory(
+                    predicate="事实", value="同轮抽出的事实", status="candidate",
+                    confidence=0.95, source_type="llm:test/model")
+            finally:
+                conn.close()
+            return {"status": "ok", "tasks": len(tasks), "drafts": 1}
+
+        with mock.patch.object(scheduler, "_run_llm_pool", fake_pool), \
+                mock.patch("aimem.llm.resolve", lambda *a, **k: {"bridge": True}):
+            s = sync(cfg)
+        self.assertGreater(seen.get("tasks", 0), 0, "fixture sessions must queue an LLM task")
+        self.assertEqual(s["promoted"], 1)
+        conn = connect(cfg.db_path)
+        row = conn.execute("SELECT status FROM memory WHERE value='同轮抽出的事实'").fetchone()
+        conn.close()
+        self.assertEqual(row["status"], "active")
+
     def test_sync_idempotent(self):
         tmp = tempfile.mkdtemp()
         cfg = make_cfg(tmp)

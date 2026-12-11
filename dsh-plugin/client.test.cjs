@@ -16,14 +16,14 @@ const filename = path.join(__dirname, 'client.cjs');
 const code = fs.readFileSync(filename, 'utf8');
 
 const status = {
-  ok: true, version: '0.1.25', home: 'C:/tmp/aimem', db: true,
+  ok: true, version: '0.1.26', home: 'C:/tmp/aimem', db: true,
   memories: { active: 20, candidate: 4 }, active: 20, candidates: 4, evidence: 571,
   embedded_active: 20, embedding_model: 'bge', conflicts: 2,
   last_success_at: '2026-12-10T10:57:09+00:00', last_attempt_at: null, last_error: null,
   sources: ['dsh'], sync_days: 3,
   outlook: { enabled: true, folders: 9, history_from: null },
   llm: {
-    enabled: false, allowed_sources: [], threshold: 0,
+    enabled: false, allowed_sources: [],
     model: {
       provider: 'deepseek-account', model: 'deepseek-flash',
       label: 'deepseek-account / deepseek-flash', source: 'dsh',
@@ -230,6 +230,8 @@ test('panel lists the DSH catalog and saves follow or a pinned model', async () 
   assert.match(text, /初始化消化/);
   assert.match(text, /增量消化/);
   assert.match(text, /跟随 DSH 当前模型（deepseek-account \/ deepseek-flash）/);
+  assert.doesNotMatch(text, /自动晋级阈值/, 'the promotion threshold is no longer a panel field');
+  assert.match(text, /≥0\.9/, 'the fixed promotion rule is explained instead');
 
   const select = tree.root.findByType('select');
   assert.equal(select.props.value, 'follow', 'the unset pin follows the DSH selection');
@@ -265,7 +267,7 @@ test('panel lists the DSH catalog and saves follow or a pinned model', async () 
   let save = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('保存配置'));
   assert.ok(save, 'save button');
   await act(async () => { await save.props.onClick(); });
-  assert.deepEqual(Object.keys(saves[0]).sort(), ['allowed_sources', 'enabled', 'model', 'threshold']);
+  assert.deepEqual(Object.keys(saves[0]).sort(), ['allowed_sources', 'enabled', 'model']);
   assert.equal(saves[0].model, null, 'following DSH clears any pin');
   assert.equal(saves[0].enabled, true);
   assert.deepEqual(Array.from(saves[0].allowed_sources), ['dsh']);

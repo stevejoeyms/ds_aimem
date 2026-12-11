@@ -100,4 +100,4 @@
 |---|---|
 | 默认从「人审闸门」改为「全自动 + 事后撤回」 | 社区实践对齐：mem0 / Zep / letta 均自动入库、事后纠错；逐条人审在量级下不可持续（本机 91 条积压即为实证） |
 | 新增 `aimem digest`（全量生效 + 近似去重 supersede + 重建图谱） | 自动化对应的人审替代物：去重用归一化前缀/包含判定（保守，宁缺勿滥） |
-| 闸门仍可启用 | `auto_promote_threshold` 调高即恢复分档；邮件 `email_auto_promote` 独立开关 |
+| 模型事实固定晋级 | `llm:*` 置信度 ≥0.9 在每次 sync 收尾自动生效；规则候选仍看配置文件里的 `auto_promote_threshold`，邮件 `email_auto_promote` 独立开关 |

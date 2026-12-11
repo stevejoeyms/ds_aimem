@@ -9,7 +9,7 @@
 安装后在左侧栏点「本地记忆」，主区打开面板：
 
 - **状态区**：结论记忆、候选、证据、向量覆盖、邮件授权、上次同步、待裁决冲突。只读，不触发同步。
-- **LLM 消化区**：模型下拉，选项来自 DSH 的模型目录（`ctx.llm.listProviders()` + `listModels()`），首项是「跟随 DSH 当前模型」；另有启用开关、自动晋级阈值、只允许 DSH 会话外发。保存后只写本机 `config.json` 的消化偏好和可选的 `provider/model` pin；这里没有 Base URL 或密钥输入。
+- **LLM 消化区**：模型下拉，选项来自 DSH 的模型目录（`ctx.llm.listProviders()` + `listModels()`），首项是「跟随 DSH 当前模型」；另有启用开关和只允许 DSH 会话外发。保存后只写本机 `config.json` 的消化偏好和可选的 `provider/model` pin；这里没有 Base URL 或密钥输入。
 - **消化区**：两个按钮，都会新开一个对话并把完整指令填进输入框；确认后按 Enter 发送。
   - **初始化消化**：访谈式。模型先问三件事（这次消化哪些来源、Outlook 从哪开始回填、要不要建每日任务），你按编号回答后它才执行一次完整消化：`configure_sources` → `sync_now(include_outlook=…)` → 需要时 `configure_llm` → 需要时 `schedule_create` → 给确认清单。提示词不含客户名、写死日期或本机路径。
   - **增量消化**：执行式。不问问题，直接 `sync_now(include_outlook=true)`，只回报统计与剩余进度。这段指令原文就是给定时任务用的 prompt。
@@ -56,7 +56,7 @@
 
 模型来自 DSH 的模型目录，不由 aimem 维护凭据：面板里可以选「跟随 DSH 当前模型」（默认，DSH 换模型下一次消化就生效），也可以固定目录里的任意 `provider/model`。调用由宿主 `ctx.llm` 执行；aimem 只保存路由名，不保存 Base URL 或 API Key。每次抽到的结论按实际 `provider/model` 记账，换模型就是新一批，旧批次并存。不想把会话发给模型，就把 `llm.enabled` 设为 false（默认关闭；插件尊重你的配置，不会自己打开）。注意：开启 `llm.enabled` 后，**被动每日同步也会执行 `llm_extract` / `kg_extract`，会产生模型调用费用**。抽取失败自动退回规则关系，不影响同步。
 
-云端抽取默认不发送任何来源。面板勾选「只允许 DSH 会话外发」等价于 `"allowed_sources": ["dsh"]`；允许项的粒度是采集源，请勿把混有不应外发内容的采集源加入。Outlook 与通用 xlsx 不允许走这条抽取路径。模型抽出的事实先以 `candidate` 写入，其中由模型自报置信度 `>= 0.9` 且原文引句校验通过的事实会在 `digest` 时**自动晋级为 `active`**（进入 `recall` 的 `memory` 段，但**不会**注入偏好快照），低置信候选保留为 `candidate`；可通过面板的自动晋级阈值或 `auto_promote_threshold` 收紧，不要求人工审核。旧偏好快照会在新版本中失效，下一次同步重建。
+云端抽取默认不发送任何来源。面板勾选「只允许 DSH 会话外发」等价于 `"allowed_sources": ["dsh"]`；允许项的粒度是采集源，请勿把混有不应外发内容的采集源加入。Outlook 与通用 xlsx 不允许走这条抽取路径。模型抽出的事实先以 `candidate` 写入，其中由模型自报置信度 `>= 0.9` 且原文引句校验通过的事实会在**每次 `sync` 收尾自动晋级为 `active`**（进入 `recall` 的 `memory` 段，但**不会**注入偏好快照），低置信候选保留为 `candidate`。这里不要求人工审核，也没有面板开关；`config.json` 里的 `auto_promote_threshold` 只影响规则候选，默认 0。旧偏好快照会在新版本中失效，下一次同步重建。
 
 图谱支持只读 `memory_graph(evidence_only=True)` 在聊天中按需查询，也可用于本地关系排查、核对原句和导出：例如 `aimem graph --node "报价系统" --rel "依赖" --depth 2 --evidence-only`。普通聊天的 `recall` 同时融合 1–2 跳图谱邻域与证据/台账检索。
 

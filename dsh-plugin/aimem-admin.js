@@ -25,16 +25,12 @@ function validPin(pin) {
 function validSave(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false
   const keys = Object.keys(payload)
-  if (keys.some(k => !['enabled', 'allowed_sources', 'threshold', 'model'].includes(k))) return false
+  if (keys.some(k => !['enabled', 'allowed_sources', 'model'].includes(k))) return false
   if (typeof payload.enabled !== 'boolean') return false
   if (payload.model !== undefined && !validPin(payload.model)) return false
   if (payload.allowed_sources !== undefined) {
     const list = payload.allowed_sources
     if (!Array.isArray(list) || list.length > 8 || list.some(x => x !== 'dsh')) return false
-  }
-  if (payload.threshold !== undefined) {
-    const value = payload.threshold
-    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) return false
   }
   return true
 }

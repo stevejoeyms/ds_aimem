@@ -469,6 +469,10 @@ class PluginRuntimeVNextTest(unittest.TestCase):
                 self.assertIn("@aimem", server.instructions)
                 self.assertIn("@aimem", server.tools["recall"].__doc__)
                 self.assertIn("scope", server.tools["remember"].__doc__)
+                import inspect
+                params = inspect.signature(server.tools["configure_llm"]).parameters
+                self.assertEqual(list(params), ["enabled", "allowed_sources", "model"])
+                self.assertNotIn("auto_promote_threshold", params)
 
                 api.remember("项目使用 PostgreSQL", kind="decision", scope="orion")
                 self.assertFalse((cfg.home / "prompt-preferences.json").exists())
@@ -829,6 +833,7 @@ class AdminConfigTest(unittest.TestCase):
                 cases = [
                     ({"enabled": True, "allowed_sources": ["email"]}, "unsupported_source"),
                     ({"enabled": True, "threshold": 1.5}, "invalid_request"),
+                    ({"enabled": True, "threshold": 0.7}, "invalid_request"),
                     ({"enabled": "yes"}, "invalid_request"),
                     ({"enabled": True, "provider": "deepseek-account"}, "invalid_request"),
                     ({"enabled": True, "model": "deepseek-flash"}, "invalid_request"),
@@ -840,22 +845,24 @@ class AdminConfigTest(unittest.TestCase):
                 ]
                 for payload, error in cases:
                     self.assertEqual(plugin_runtime.admin_set_llm(payload)["error"], error)
+                reply = plugin_runtime.admin_set_llm({"enabled": True, "threshold": 0.7})
+                self.assertEqual(reply["fields"], ["threshold"])
                 self.assertFalse((Path(tmp) / "config.json").exists())
 
                 saved = plugin_runtime.admin_set_llm({
-                    "enabled": True, "allowed_sources": ["dsh"], "threshold": 0.7,
+                    "enabled": True, "allowed_sources": ["dsh"],
                 })
                 self.assertTrue(saved["ok"])
                 self.assertEqual(sorted(saved["llm"]),
-                                 ["allowed_sources", "bridge", "default", "enabled", "model", "threshold"])
+                                 ["allowed_sources", "bridge", "default", "enabled", "model"])
                 self.assertEqual(saved["llm"]["model"]["source"], "dsh")
                 cfg = Config.load()
                 self.assertEqual(cfg.llm["allowed_sources"], ["dsh"])
-                self.assertEqual(cfg.auto_promote_threshold, 0.7)
+                self.assertEqual(cfg.auto_promote_threshold, 0.0)
                 self.assertNotIn("provider", cfg.llm)
                 self.assertNotIn("api_key", cfg.llm)
                 raw = json.loads((Path(tmp) / "config.json").read_text(encoding="utf-8"))
-                self.assertEqual(set(raw), {"llm", "auto_promote_threshold"})
+                self.assertEqual(set(raw), {"llm"})
                 self.assertEqual(set(raw["llm"]), {"enabled", "allowed_sources"})
                 self.assertNotIn("sources", raw)
                 local, prepared = plugin_runtime.load_local()
@@ -865,6 +872,25 @@ class AdminConfigTest(unittest.TestCase):
                 self.assertNotIn("providers", status)
                 self.assertFalse(status["llm"]["bridge"]["available"])
                 self.assertNotIn("sk-test-secret", json.dumps(status, ensure_ascii=False))
+
+    def test_set_llm_never_touches_promotion_threshold(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            home.joinpath("config.json").write_text(json.dumps({
+                "llm": {"enabled": False, "allowed_sources": []},
+                "auto_promote_threshold": 0.7,
+            }), encoding="utf-8")
+            env = {"AIMEM_HOME": tmp, "DSH_HOME": tmp}
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                    plugin_runtime, "writer_lock", lambda home: nullcontext()):
+                saved = plugin_runtime.admin_set_llm({"enabled": True, "allowed_sources": ["dsh"]})
+            self.assertTrue(saved["ok"])
+            self.assertNotIn("threshold", saved["llm"])
+            raw = json.loads((home / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw["auto_promote_threshold"], 0.7)
+            self.assertEqual(raw["llm"]["allowed_sources"], ["dsh"])
 
     def test_set_llm_clears_endpoints_but_keeps_a_route_pin(self):
         from contextlib import nullcontext

@@ -228,17 +228,12 @@ window.__ModuleLoader__.load({
       const set = (key, value) => setForm(current => ({ ...current, [key]: value }));
 
       const save = async () => {
-        if (form.threshold === '' || !Number.isFinite(Number(form.threshold))) {
-          setMessage('自动晋级阈值需要 0–1 之间的数字。');
-          return;
-        }
         setBusy(true);
         setMessage('');
         try {
           await props.onSave({
             enabled: form.enabled,
             allowed_sources: form.allowDsh ? ['dsh'] : [],
-            threshold: Number(form.threshold),
             model: splitRoute(form.modelKey),
           });
           setMessage('已保存。');
@@ -297,19 +292,15 @@ window.__ModuleLoader__.load({
           }),
           '启用 LLM 消化（同步时用当前模型抽结论、实体和关系）'),
 
-        h('div', { style: S.row },
-          h('label', { style: S.field },
-            h('span', { style: S.label }, '自动晋级阈值（0–1）'),
-            h('input', {
-              style: S.input, type: 'number', min: 0, max: 1, step: 0.05, value: form.threshold,
-              onChange: event => set('threshold', event.target.value),
-            })),
-          h('label', { style: { ...S.check, flex: '1 1 240px', paddingBottom: 8 } },
-            h('input', {
-              type: 'checkbox', checked: form.allowDsh,
-              onChange: event => set('allowDsh', event.target.checked),
-            }),
-            '只允许 DSH 会话外发（推荐）')),
+        h('div', { style: { ...S.hint, marginTop: -8, marginBottom: 10 } },
+          '模型抽出的事实置信度 ≥0.9 会在同步收尾自动生效；更低的留在候选。'),
+
+        h('label', { style: { ...S.check, margin: '0 0 8px' } },
+          h('input', {
+            type: 'checkbox', checked: form.allowDsh,
+            onChange: event => set('allowDsh', event.target.checked),
+          }),
+          '只允许 DSH 会话外发（推荐）'),
         form.allowDsh ? null : h('div', {
           style: { ...S.hint, marginTop: -6, marginBottom: 10 },
         }, '未勾选 = 不允许任何来源外发，LLM 消化不会调用模型。'),
@@ -393,7 +384,7 @@ window.__ModuleLoader__.load({
       }, [api, status]);
 
       const llm = status && status.llm ? status.llm : {
-        enabled: false, allowed_sources: [], threshold: 0,
+        enabled: false, allowed_sources: [],
         model: { provider: '', model: '', label: '', source: 'dsh' },
         default: { provider: '', model: '', label: '' },
         bridge: { available: false, reason: 'not_injected' },
@@ -403,12 +394,11 @@ window.__ModuleLoader__.load({
       const initial = useMemo(() => ({
         enabled: Boolean(llm.enabled),
         allowDsh: Array.isArray(llm.allowed_sources) && llm.allowed_sources.indexOf('dsh') >= 0,
-        threshold: String(typeof llm.threshold === 'number' ? llm.threshold : 0),
         modelKey: model.source === 'configured' && model.provider && model.model
           ? routeKey(model.provider, model.model) : FOLLOW,
         modelLabel: model.label || '',
         defaultLabel: fallback.label || '',
-      }), [llm.enabled, JSON.stringify(llm.allowed_sources), llm.threshold,
+      }), [llm.enabled, JSON.stringify(llm.allowed_sources),
         model.provider, model.model, model.label, model.source, fallback.label]);
 
       if (loading && !status) {

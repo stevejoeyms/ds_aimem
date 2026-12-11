@@ -899,7 +899,6 @@ def _digest_prefs(cfg) -> dict:
     return {
         "enabled": llm.get("enabled") is True,
         "allowed_sources": [x for x in (llm.get("allowed_sources") or []) if isinstance(x, str)],
-        "threshold": float(cfg.auto_promote_threshold or 0.0),
         "model": {"provider": provider, "model": model, "label": _model_label(provider, model),
                   "source": "configured" if pinned else "dsh"},
         "default": {"provider": default_provider, "model": default_model,
@@ -915,7 +914,7 @@ def admin_status() -> dict:
     home = cfg.home
     db_path = Path(cfg.db_path)
     status: dict = {
-        "ok": True, "version": "0.1.25", "home": str(home), "db": db_path.is_file(),
+        "ok": True, "version": "0.1.26", "home": str(home), "db": db_path.is_file(),
         "memories": {}, "active": 0, "candidates": 0, "evidence": 0,
         "embedded_active": 0, "embedding_model": "", "conflicts": 0,
         "last_success_at": None, "last_attempt_at": None, "last_error": None,
@@ -998,7 +997,7 @@ def _write_config_data(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-ADMIN_LLM_FIELDS = ("enabled", "allowed_sources", "threshold", "model")
+ADMIN_LLM_FIELDS = ("enabled", "allowed_sources", "model")
 # Old direct-connect fields are never a pin: only a provider/model route name is.
 LEGACY_LLM_FIELDS = ("base_url", "api_key")
 PROVIDER_SHAPE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
@@ -1041,13 +1040,6 @@ def admin_set_llm(payload) -> dict:
         if not all(isinstance(item, str) and item in ADMIN_SOURCES for item in sources):
             return {"ok": False, "error": "unsupported_source"}
         sources = list(dict.fromkeys(sources))
-    threshold = payload.get("threshold", None)
-    if threshold is not None:
-        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
-            return {"ok": False, "error": "invalid_request", "field": "threshold"}
-        threshold = float(threshold)
-        if not (0.0 <= threshold <= 1.0):
-            return {"ok": False, "error": "invalid_request", "field": "threshold"}
 
     home = Config().home
     path = home / "config.json"
@@ -1080,8 +1072,6 @@ def admin_set_llm(payload) -> dict:
         if sources is not None:
             llm["allowed_sources"] = sources
         data["llm"] = llm
-        if threshold is not None:
-            data["auto_promote_threshold"] = threshold
         _write_config_data(path, data)
     return {"ok": True, "llm": _digest_prefs(Config.load())}
 
@@ -1138,23 +1128,20 @@ def create_server(api: LocalApi | None = None):
 
     @server.tool(name="configure_llm")
     def tool_configure_llm(enabled: bool, allowed_sources: list[str] | None = None,
-                           auto_promote_threshold: float | None = None,
                            model: str = "") -> dict:
-        """Turn memory digestion on or off, choose which sources may be sent to the model, set
-        the promotion threshold, and optionally pin the digest model. Call only after the user
-        explicitly chose this in the current conversation; never turn it on by inference.
+        """Turn memory digestion on or off, choose which sources may be sent to the model, and
+        optionally pin the digest model. Call only after the user explicitly chose this in the
+        current conversation; never turn it on by inference.
         model: "" keeps the current route, "dsh" follows the DSH selection, and
         "provider/model" pins one route from the DSH catalog (see list_models). Never pass a base
         URL or key: the harness makes the call and owns the credentials. allowed_sources limits
         which collected sources may be sent out; recommend ["dsh"] and never add email or generic
-        xlsx. Omit allowed_sources to keep the current list. auto_promote_threshold is 0..1; omit
-        to keep the current value."""
+        xlsx. Omit allowed_sources to keep the current list. Promotion is fixed: model facts at or
+        above 0.9 become active at the end of each sync."""
         _record_mcp_activity()
         payload = {"enabled": enabled}
         if allowed_sources is not None:
             payload["allowed_sources"] = allowed_sources
-        if auto_promote_threshold is not None:
-            payload["threshold"] = auto_promote_threshold
         route = (model or "").strip()
         if route:
             if route.lower() in ("dsh", "follow", "auto"):
