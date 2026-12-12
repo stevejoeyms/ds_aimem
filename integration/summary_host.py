@@ -151,6 +151,14 @@ def main():
             )
         )
         env = {
+            **{
+                k: os.environ[k]
+                for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
+                if k in os.environ
+            },
+            "TEMP": tmp,
+            "TMP": tmp,
+            "PYTHONUTF8": "1",
             "HOME": tmp,
             "USERPROFILE": tmp,
             "DSH_HOME": str(path.parent / ".dsh"),
@@ -167,6 +175,7 @@ def main():
             input="synthetic",
             stdout=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             timeout=35,
             check=True,
         )
@@ -214,6 +223,9 @@ def sync():
             case.doCleanups()
     print("PASS")
 
+
+if not __debug__:
+    raise SystemExit("E2E requires Python assertions. Disable -O and PYTHONOPTIMIZE.")
 
 if __name__ == "__main__":
     sync() if sys.argv[1:] == ["sync"] else main()

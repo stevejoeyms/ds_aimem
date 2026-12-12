@@ -49,3 +49,7 @@ aimem graph --node "报价系统" --rel "依赖" --depth 2 --evidence-only
 ## 0.1.27 源码更新
 
 本版增加 v4 数据库升级备份、写入脱敏、可选 q1 评分、Outlook 历史分批同步、最近邮件回执与运行时代码检查。升级及降级步骤、配置示例、构建依赖见 [插件说明](dsh-plugin/README.md)。本机验证与待验收项目见 [OpenSpec 记录](openspec/changes/harden-memory-sync/verification.md)。
+
+## 测试与验收
+
+[后台总结与实体关系抽取 E2E 用例、运行命令和待验项](E2E.md)
