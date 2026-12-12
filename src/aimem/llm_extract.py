@@ -118,6 +118,8 @@ def run_for_text(cfg, store, *, text, source, key, project, scope,
     if store.conn.execute("SELECT 1 FROM llm_extract_state WHERE content_hash=?",
                           (h,)).fetchone():
         return 0
+    from .model_privacy import extraction_view
+    body = extraction_view(cfg, text)
     model_tag, out = call(cfg, body)
     return ingest(cfg, store, body=body, raw_out=out, model_tag=model_tag,
                   h=h, key=key, project=project, scope=scope, batch_id=batch_id)

@@ -271,10 +271,10 @@ test('panel lists the DSH catalog and saves follow or a pinned model', async () 
   let save = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('保存配置'));
   assert.ok(save, 'save button');
   await act(async () => { await save.props.onClick(); });
-  assert.deepEqual(Object.keys(saves[0]).sort(), ['allowed_sources', 'enabled', 'model']);
+  assert.deepEqual(Object.keys(saves[0]).sort(), ['allow_dsh', 'enabled', 'model']);
   assert.equal(saves[0].model, null, 'following DSH clears any pin');
   assert.equal(saves[0].enabled, true);
-  assert.deepEqual(Array.from(saves[0].allowed_sources), ['dsh']);
+  assert.equal(saves[0].allow_dsh, true);
 
   await act(async () => {
     tree.root.findByType('select').props.onChange({ target: { value: 'zai-coding-cn|glm-5.3' } });
@@ -287,7 +287,7 @@ test('panel lists the DSH catalog and saves follow or a pinned model', async () 
   console.log('client panel: ok');
 });
 
-test('an empty allowlist renders unchecked and saves the empty list', async () => {
+test('an empty allowlist renders unchecked and omits untouched grants', async () => {
   const { plugin } = loadPlugin(React);
   const { ctx, registrations } = fakeContext();
   plugin.apply(ctx);
@@ -312,7 +312,7 @@ test('an empty allowlist renders unchecked and saves the empty list', async () =
   assert.equal(checkboxes[1].props.checked, false, 'empty allowlist must render unchecked');
   const save = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('保存配置'));
   await act(async () => { await save.props.onClick(); });
-  assert.deepEqual(Array.from(saved.allowed_sources), []);
+  assert.equal('allowed_sources' in saved || 'allow_dsh' in saved, false);
 });
 
 test('a host without a model service says so instead of asking for a key', async () => {
@@ -429,4 +429,22 @@ test('status surfaces stale runtime and the latest mail run with expandable fail
   text = JSON.stringify(tree.toJSON());
   assert.match(text, /request timed out/);
   assert.match(text, /收起失败明细/);
+});
+
+test('model-only save leaves multi-source grants untouched', async () => {
+  const { plugin } = loadPlugin(React);
+  const { ctx, registrations } = fakeContext();
+  plugin.apply(ctx);
+  const main = registrations.find(entry => entry.options.name === 'main');
+  const data = {...status, llm:{...status.llm,enabled:true,allowed_sources:['dsh','codex']}};
+  let tree, saved;
+  const api = {status:async()=>data,models:async()=>catalog,saveLlm:async p=>{saved=p;return data.llm;}};
+  await act(async()=>{tree=TestRenderer.create(React.createElement(main.component,{api}));});
+  await act(async()=>{tree.root.findByType('select').props.onChange({target:{value:'zai-coding-cn|glm-5.3'}});});
+  const save=tree.root.findAllByType('button').find(b=>b.props.children==='保存配置');
+  await act(async()=>{await save.props.onClick();});
+  assert.equal(saved.model.model,'glm-5.3');
+  assert.equal(Object.hasOwn(saved,'allowed_sources'),false);
+  assert.equal(Object.hasOwn(saved,'allow_dsh'),false);
+  assert.match(JSON.stringify(tree.toJSON()),/codex/);
 });

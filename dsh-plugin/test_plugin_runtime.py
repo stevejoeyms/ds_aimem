@@ -1203,5 +1203,37 @@ class ReceiptMergeTest(unittest.TestCase):
                 self.assertEqual(result["last_attempt_at"], "b")
 
 
+
+
+class ScopeSettingsTest(unittest.TestCase):
+    def test_grant_patch(self):
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"AIMEM_HOME":tmp,"DSH_HOME":tmp}), \
+                mock.patch.object(plugin_runtime, "writer_lock", lambda home:nullcontext()):
+            file=Path(tmp)/"config.json"
+            file.write_text(json.dumps({"llm":{"enabled":True,"allowed_sources":["dsh","codex"]}}))
+            for extra,expected in [({"model":{"provider":"p","model":"x"}},["dsh","codex"]),
+                                    ({"allow_dsh":False},["codex"]),({"allow_dsh":True},["codex","dsh"])]:
+                reply=plugin_runtime.admin_set_llm({"enabled":True,**extra})
+                self.assertTrue(reply["ok"])
+                self.assertEqual(json.loads(file.read_text())["llm"]["allowed_sources"],expected)
+            for bad in [{"allow_dsh":1},{"allow_dsh":True,"allowed_sources":[]}]:
+                self.assertFalse(plugin_runtime.admin_set_llm({"enabled":True,**bad})["ok"])
+
+    def test_skip_revoked_mail_only(self):
+        from contextlib import nullcontext
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg=Config(home=Path(tmp))
+            cfg.email={"sync_enabled":False,"scoped_folders":[]}
+            with mock.patch.object(plugin_runtime,"load_local",return_value=(cfg,False)), \
+                 mock.patch.object(plugin_runtime,"sync_lock",return_value=nullcontext()), \
+                 mock.patch.object(plugin_runtime,"_sync_and_record",return_value={"status":"ok","sources":{"dsh":{"files":1}}}) as sync:
+                result=plugin_runtime.sync_now(include_outlook=True)
+                sync.assert_called_once_with(cfg)
+                self.assertFalse(cfg.email["sync_enabled"])
+                self.assertEqual(result["sources"]["dsh"]["files"],1)
+                self.assertEqual(result["outlook"]["reason"],"outlook_access_not_granted")
+
+
 if __name__ == "__main__":
     unittest.main()

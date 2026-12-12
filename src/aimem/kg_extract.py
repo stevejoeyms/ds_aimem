@@ -188,5 +188,7 @@ def run_for_text(cfg, store, *, text, source, key) -> dict:
     if store.conn.execute("SELECT 1 FROM kg_extract_state WHERE content_hash=?",
                           (h,)).fetchone():
         return {"entities": 0, "relations": 0, "skipped": "cached"}
+    from .model_privacy import extraction_view
+    body = extraction_view(cfg, text)
     model_tag, out = call(cfg, body)
     return ingest(cfg, store, body=body, raw_out=out, model_tag=model_tag, h=h, key=key)

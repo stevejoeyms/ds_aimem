@@ -25,9 +25,10 @@ function validPin(pin) {
 function validSave(payload) {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false
   const keys = Object.keys(payload)
-  if (keys.some(k => !['enabled', 'allowed_sources', 'model'].includes(k))) return false
+  if (keys.some(k => !['enabled', 'allowed_sources', 'model', 'allow_dsh'].includes(k))) return false
   if (typeof payload.enabled !== 'boolean') return false
   if (payload.model !== undefined && !validPin(payload.model)) return false
+  if ('allow_dsh' in payload && (typeof payload.allow_dsh !== 'boolean' || 'allowed_sources' in payload)) return false
   if (payload.allowed_sources !== undefined) {
     const list = payload.allowed_sources
     if (!Array.isArray(list) || list.length > 8 || list.some(x => x !== 'dsh')) return false

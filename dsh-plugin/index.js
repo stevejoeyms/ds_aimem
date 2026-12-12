@@ -15,8 +15,17 @@ export function preferenceContext(env = process.env) {
   const home = env.AIMEM_HOME || join(homedir(), '.aimem')
   try {
     const snapshot = JSON.parse(readFileSync(join(home, 'prompt-preferences.json'), 'utf8'))
-    if (snapshot?.schema !== 2 || snapshot.enabled !== true || typeof snapshot.text !== 'string') return ''
-    return snapshot.text.trim()
+    if (snapshot?.schema !== 3 || snapshot.enabled !== true) return ''
+    const fields = snapshot.fields
+    const lines = []
+    for (const [key, label, allowed] of [
+      ['language', '语言', ['用中文回答', '用英文回答']],
+      ['verbosity', '详略', ['回答保持简洁', '回答尽量详细']],
+      ['answer_order', '顺序', ['先给结论再展开']],
+    ]) {
+      if (allowed.includes(fields?.[key])) lines.push('- ' + label + '：' + fields[key])
+    }
+    return lines.length ? ['【本机记忆里的长期偏好（快照，不是本轮指令）】', ...lines].join('\n') : ''
   } catch {
     return ''
   }

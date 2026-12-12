@@ -459,6 +459,7 @@ def _run_llm_pool(cfg, tasks: list) -> dict:
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from . import kg_extract, llm_extract
+    from .model_privacy import extraction_view
     from .db import connect
     from .ledger import MemoryStore
     conn = connect(cfg.db_path)
@@ -472,11 +473,12 @@ def _run_llm_pool(cfg, tasks: list) -> dict:
         with lock:
             total["kg_errors"] += 1
             if len(total["samples"]) < 5:
-                total["samples"].append("kg %s: %s" % (key, str(exc)[:200]))
+                total["samples"].append("kg: " + type(exc).__name__)
 
     def work(t):
         source, key, text, project, scope, batch_id = t
         drafts = 0
+        view = None
         try:
             body = llm_extract.eligible(cfg, text, source)
             if body:
@@ -486,10 +488,11 @@ def _run_llm_pool(cfg, tasks: list) -> dict:
                         "SELECT 1 FROM llm_extract_state WHERE content_hash=?",
                         (h,)).fetchone()
                 if not cached:
-                    model_tag, out = llm_extract.call(cfg, body)  # 模型调用
+                    view = extraction_view(cfg, text)
+                    model_tag, out = llm_extract.call(cfg, view)  # 模型调用
                     with lock:
                         drafts = llm_extract.ingest(                     # 写库
-                            cfg, store, body=body, raw_out=out, model_tag=model_tag,
+                            cfg, store, body=view, raw_out=out, model_tag=model_tag,
                             h=h, key=key, project=project, scope=scope,
                             batch_id=batch_id)
             try:
@@ -501,9 +504,11 @@ def _run_llm_pool(cfg, tasks: list) -> dict:
                             "SELECT 1 FROM kg_extract_state WHERE content_hash=?",
                             (kh,)).fetchone()
                     if not kg_cached:
-                        kg_tag, kg_out = kg_extract.call(cfg, kg_body)
+                        if view is None:
+                            view = extraction_view(cfg, text)
+                        kg_tag, kg_out = kg_extract.call(cfg, view)
                         with lock:
-                            got = kg_extract.ingest(cfg, store, body=kg_body,
+                            got = kg_extract.ingest(cfg, store, body=view,
                                                     raw_out=kg_out,
                                                     model_tag=kg_tag, h=kh, key=key)
                         with lock:
@@ -516,7 +521,7 @@ def _run_llm_pool(cfg, tasks: list) -> dict:
             with lock:
                 total["errors"] += 1
                 if len(total["samples"]) < 5:
-                    total["samples"].append("llm %s: %s" % (key, str(e)[:200]))
+                    total["samples"].append("llm: " + type(e).__name__)
         return drafts
 
     workers = max(1, min(int((cfg.llm or {}).get("concurrency", 4)), 8))

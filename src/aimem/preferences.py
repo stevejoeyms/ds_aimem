@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 from .util import now_iso
@@ -41,14 +42,37 @@ def _match(field_rules, value: str) -> str:
     return ""
 
 
+_UNIVERSAL = re.compile(
+    r"全局|所有(?:的)?(?:项目|对话|会话)|跨项目|无论(?:哪个|什么)项目|任何项目|"
+    r"all (?:projects|conversations)|globally", re.I)
+_LIMITED = re.compile(
+    r"项目|这次|此次|这轮|这回|本次|本轮|当前|临时|暂时|仅限|这份|今天|这条|"
+    r"客户说|他说|她说|例如|举例|不要用|不喜欢|不想|别用|不偏好|不要再|禁止|"
+    r"this (?:time|chat|project)|for now|only|never|do not|don't|[「『“\x22]|[?？]", re.I)
+_STYLE = re.compile(
+    r"回答|回复|答复|交流|沟通|输出|先[给讲说]结论|结论[在先]|"
+    r"^(?:我偏好|以后都用|默认用|请始终用)(?:中文|英文|简洁|简短|详细)$|"
+    r"\b(?:respond|reply|answers?|responses?|replies|brief|concise)\b", re.I)
+
+
+def _global_style(row):
+    value = row["value"].strip()
+    if _LIMITED.search(_UNIVERSAL.sub("", value)) or not _STYLE.search(value):
+        return False
+    return bool(_UNIVERSAL.search(value) or
+                (row["scope"] == "global" and not row["project"]))
+
+
 def build(conn) -> dict:
     """从台账取最新命中的偏好指令；没有命中就是空 dict（不注入）。"""
     fields: dict = {}
     rows = conn.execute(
-        "SELECT memory_id, value, recorded_at FROM memory"
+        "SELECT memory_id, value, recorded_at, scope, project FROM memory"
         " WHERE predicate='偏好' AND status='active' AND source_type NOT LIKE 'llm:%'"
         " ORDER BY recorded_at DESC, memory_id")
     for row in rows:
+        if not _global_style(row):
+            continue
         for name, *rules in _FIELDS:
             if name in fields:
                 continue
@@ -84,7 +108,7 @@ def write(cfg, conn=None) -> dict:
         if own:
             conn.close()
     text = render(fields) if enabled else ""
-    payload = {"schema": 2, "enabled": enabled, "text": text,
+    payload = {"schema": 3, "enabled": enabled, "text": text,
                "fields": {name: fields[name]["directive"] for name in fields},
                "updated_at": now_iso(),
                "source": "aimem ledger (active non-LLM preferences)"}
@@ -103,6 +127,6 @@ def load(cfg) -> dict:
         data = json.loads(snapshot_path(cfg).read_text(encoding="utf-8"))
     except Exception:
         return {"enabled": False, "text": ""}
-    if not isinstance(data, dict) or data.get("schema") != 2 or data.get("enabled") is not True:
+    if not isinstance(data, dict) or data.get("schema") != 3 or data.get("enabled") is not True:
         return {"enabled": False, "text": ""}
     return data

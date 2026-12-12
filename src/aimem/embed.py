@@ -88,6 +88,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _embed_texts(ep: dict, texts: list, *, query: bool = False) -> list:
     local = ep.get("local", False)
+    if not local:
+        from .model_privacy import protected_texts
+        texts = protected_texts(texts)
     if local and query:
         texts = [LOCAL_BGE_QUERY_PREFIX + text for text in texts]
     body = json.dumps({"model": ep["model"], "input": texts},

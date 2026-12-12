@@ -90,5 +90,25 @@ class PreferenceSnapshotTest(unittest.TestCase):
         self.assertEqual(preferences.load(self.cfg)["text"], "")
 
 
+
+
+class PreferenceBoundaryTest(unittest.TestCase):
+    def test_scope_and_ambiguous(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        conn = connect(Config(home=Path(home)).db_path)
+        self.addCleanup(conn.close)
+        init_db(conn)
+        store = MemoryStore(conn)
+        for i, text in enumerate(["这个项目我偏好英文回答", "这次请用英文", "我不喜欢英文回答",
+                                  "客户说我偏好英文", "我喜欢英文电影", "我偏好英文回答"]):
+            store.add_memory(predicate="偏好", value=text, scope="global" if i < 5 else "A",
+                             status="active", source_type="dsh", source_id="synthetic")
+        self.assertEqual(preferences.build(conn), {})
+        store.add_memory(predicate="偏好", value="所有项目都用中文回答，先给结论",
+                         scope="A", project="/demo/A", status="active", source_type="dsh")
+        self.assertEqual(set(preferences.build(conn)), {"language", "answer_order"})
+        self.assertGreaterEqual(conn.execute("SELECT COUNT(*) FROM memory").fetchone()[0], 7)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -124,7 +124,7 @@ window.__ModuleLoader__.load({
         '   邮件回填按实际回执报告 windows_done/windows_total、caught_up 和 remaining_days。',
         '   status 里 stale_runtime=true 时提醒我重启插件（代码改了但服务还在跑旧代码）。',
         '3. 没有变化就直接说「无变化」。',
-        '4. Outlook 还没授权时，include_outlook=true 会返回 not_configured，这是预期结果，照实说一句继续。',
+        '4. Outlook 未授权时仅跳过邮件，照实报告会话同步结果。',
         '5. 不要新建或修改定时任务，也不要修改来源、授权或模型配置，不要删除任何记忆或证据。',
       ].join('\n');
     }
@@ -267,7 +267,7 @@ window.__ModuleLoader__.load({
         try {
           await props.onSave({
             enabled: form.enabled,
-            allowed_sources: form.allowDsh ? ['dsh'] : [],
+            ...(form.allowDsh === initial.allowDsh ? {} : { allow_dsh: form.allowDsh }),
             model: splitRoute(form.modelKey),
           });
           setMessage('已保存。');
@@ -286,11 +286,11 @@ window.__ModuleLoader__.load({
         ? '模型目录读取失败（' + (catalog.error || 'unknown') + '）；仍然可以保存「跟随 DSH」。'
         : catalog.available === false
           ? '当前宿主没有可读的模型目录（' + (catalog.error || 'no_llm_service') + '）：消化会如实降级，规则与本地向量照常。'
-          : '选「跟随」不写 pin，DSH 换模型后下一次消化立刻生效；选具体模型就固定用它。';
+          : '跟随 DSH 或固定一个模型。发送前在本机脱敏，仍可能漏检。';
 
       return h('div', { style: S.form },
         h('div', { style: S.field },
-          h('span', { style: S.label }, '消化模型（选项来自 DSH 的模型目录）'),
+          h('span', { style: S.label }, '消化模型'),
           h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
             h('select', {
               style: { ...S.input, flex: '1 1 260px', cursor: 'pointer' },
@@ -324,7 +324,7 @@ window.__ModuleLoader__.load({
             type: 'checkbox', checked: form.enabled,
             onChange: event => set('enabled', event.target.checked),
           }),
-          '启用 LLM 消化（同步时用当前模型抽结论、实体和关系）'),
+          '启用 LLM 消化'),
 
         h('div', { style: { ...S.hint, marginTop: -8, marginBottom: 10 } },
           '模型抽出的事实置信度 ≥0.9 会在同步收尾自动生效；更低的留在候选。'),
@@ -334,10 +334,11 @@ window.__ModuleLoader__.load({
             type: 'checkbox', checked: form.allowDsh,
             onChange: event => set('allowDsh', event.target.checked),
           }),
-          '只允许 DSH 会话外发（推荐）'),
-        form.allowDsh ? null : h('div', {
+          '允许将 DSH 会话发送给消化模型'),
+        initial.others.length ? h('div', { style: S.hint },
+          '其他已授权来源（保持不变） ' + initial.others.join('、')) : form.allowDsh ? null : h('div', {
           style: { ...S.hint, marginTop: -6, marginBottom: 10 },
-        }, '未勾选 = 不允许任何来源外发，LLM 消化不会调用模型。'),
+        }, '尚未授权外发，不会调用模型。'),
 
         h('div', { style: { ...S.row, marginTop: 14, marginBottom: 0 } },
           h('button', {
@@ -427,6 +428,7 @@ window.__ModuleLoader__.load({
       const fallback = llm.default || {};
       const initial = useMemo(() => ({
         enabled: Boolean(llm.enabled),
+        others: (llm.allowed_sources || []).filter(name => name !== 'dsh'),
         allowDsh: Array.isArray(llm.allowed_sources) && llm.allowed_sources.indexOf('dsh') >= 0,
         modelKey: model.source === 'configured' && model.provider && model.model
           ? routeKey(model.provider, model.model) : FOLLOW,
@@ -446,7 +448,7 @@ window.__ModuleLoader__.load({
           h('div', { style: S.sectionHead },
             h('div', null,
               h('h1', { style: S.h1 }, '本地记忆'),
-              h('p', { style: S.sub }, '本机台账、证据与向量；LLM 只在你允许的来源上抽取。')),
+              h('p', { style: S.sub }, '记住长期偏好，按话题找回过去的决定和原文。')),
             h('button', { style: S.button, onClick: refresh, disabled: loading }, loading ? '刷新中…' : '刷新')),
 
           error ? h(ErrorBanner, { text: error }) : null,
@@ -461,6 +463,9 @@ window.__ModuleLoader__.load({
             h('div', { style: S.sectionHead },
               h('h2', { style: S.h2 }, '状态'),
               h('span', { style: S.hint }, status && status.home ? status.home : '')),
+            h('details', null,
+              h('summary', { style: { ...S.hint, cursor: 'pointer' } },
+                status ? '已记住 ' + status.active + ' 条 · 查看证据、向量与邮件授权' : '状态详情'),
             h('div', { style: S.grid },
               h(Card, { label: '结论记忆', value: status ? status.active : '—', hint: '已生效，可被召回' }),
               h(Card, { label: '候选', value: status ? status.candidates : '—', hint: '等待晋级或被否决' }),
@@ -478,7 +483,7 @@ window.__ModuleLoader__.load({
               h(Card, {
                 label: '待裁决冲突', value: status ? status.conflicts : '—',
                 tone: status && status.conflicts ? DANGER : TEXT, hint: '并列保留，不自动裁决',
-              })),
+              }))),
             h('p', { style: S.note },
               '上次成功同步：' + (status ? fmtTime(status.last_success_at) : '—')
               + (status && status.last_error ? '；最近错误：' + status.last_error : '')
@@ -513,8 +518,7 @@ window.__ModuleLoader__.load({
                 onClick: () => start('incremental'),
               }, digestBusy === 'incremental' ? '正在打开…' : '增量消化')),
             h('p', { style: S.note },
-              '初始化 = 访谈：先问你这次消化哪些来源、Outlook 从哪开始回填、要不要建每日任务，收到回答后跑一次完整消化。'
-              + '增量 = 执行：不提问，直接 sync_now(include_outlook=true) 并只回报统计；这段指令也可以直接用作定时任务的 prompt。'),
+              '首次使用选初始化。增量只同步已授权来源，未授权邮箱时跳过邮件。'),
             h('p', { style: S.note },
               '两个按钮都只是把指令填进新对话的输入框，不会替你发送；发送前可以改。')),
 

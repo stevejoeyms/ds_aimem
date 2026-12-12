@@ -40,3 +40,9 @@ The plugin MUST allow authorized retained text to be recalled independently of t
 #### Scenario: Repeated import after a rename
 - **WHEN** unchanged content is imported again under a new path
 - **THEN** the same full text is not stored twice and the original source remains traceable
+
+### Requirement: Background model privacy
+AIMem MUST protect both fact and relationship summaries before sending any authorized evidence to a model and keep exact quote validation.
+#### Scenario: AC-M1 Background intake and retry
+- **WHEN** authorized DSH history includes the eight synthetic privacy categories and extraction runs through the selected, pinned or direct model
+- **THEN** every request MUST omit the original identifiers, distinguish different phone values and preserve relevant business text in the protected quote view. A masking failure MUST send zero requests and cannot be recorded as successful extraction.

@@ -330,6 +330,8 @@ def model_tag(llm_cfg: dict, *, provider: str = None, model: str = None) -> str:
 def chat(llm_cfg: dict, messages: list, *, max_tokens: int = 2000,
          temperature: float = 0.2, timeout_s: int = 90,
          provider: str = None, model: str = None) -> str:
+    from .model_privacy import protected_messages
+    messages = protected_messages(messages)
     ep = resolve(llm_cfg, provider=provider, model=model)
     if ep.get("bridge"):
         return _bridge_chat(ep, messages, max_tokens=max_tokens,
