@@ -619,7 +619,8 @@ class PluginRuntimeVNextTest(unittest.TestCase):
             try:
                 before = plugin_runtime._get_last_mcp_activity()
                 time.sleep(0.01)
-                api.status()
+                with mock.patch.object(plugin_runtime, "load_local", return_value=(cfg, True)):
+                    api.status()
                 after_status = plugin_runtime._get_last_mcp_activity()
                 self.assertGreater(after_status, before)
                 time.sleep(0.01)
@@ -646,7 +647,13 @@ class PluginRuntimeVNextTest(unittest.TestCase):
             def stop(self, timeout=10.0):
                 events.append(("monitor.stop", timeout))
 
-        fake_api = types.SimpleNamespace(cfg=_make_cfg(tempfile.gettempdir()))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cfg = _make_cfg(tmp.name)
+        conn = connect(cfg.db_path)
+        self.addCleanup(conn.close)
+        init_db(conn)
+        fake_api = types.SimpleNamespace(cfg=cfg, conn=conn)
         with mock.patch.object(plugin_runtime, "_ensure_utf8"), \
              mock.patch.object(plugin_runtime, "create_server", return_value=(_FakeServer(), fake_api)), \
              mock.patch.object(plugin_runtime, "maybe_start_passive_sync", side_effect=lambda *_a, **_kw: events.append("passive.start") or True), \
@@ -1179,6 +1186,21 @@ class LlmBridgeTest(unittest.TestCase):
         self.assertEqual(live["reason"], "unreachable")
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(self.llm.bridge_status(), {})
+
+
+class ReceiptMergeTest(unittest.TestCase):
+    def test_disabled_preserves_mail_but_updates_attempt(self):
+        from sync_receipt import read, record
+        from contextlib import closing
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_cfg(tmp)
+            mail = {"status": "partial", "windows_done": 3}
+            record(cfg, {"status": "partial", "finished_at": "a", "outlook": mail})
+            record(cfg, {"status": "ok", "finished_at": "b", "outlook": {"status": "disabled"}})
+            with closing(connect(cfg.db_path)) as conn:
+                result = read(conn)
+                self.assertEqual(result["latest"]["outlook"], mail)
+                self.assertEqual(result["last_attempt_at"], "b")
 
 
 if __name__ == "__main__":

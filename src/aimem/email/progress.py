@@ -76,8 +76,11 @@ def advance(conn, key, window, *, complete):
         return False
     if window.end <= window.start or window.start != _minute(window.start) or window.end != _minute(window.end):
         raise ValueError("Invalid Outlook interval")
+    saved = conn.execute("SELECT covered_to FROM outlook_progress WHERE scope_key=?", (key,)).fetchone()
+    if not saved or datetime.fromisoformat(saved[0]) != window.start:
+        return False
     result = conn.execute("UPDATE outlook_progress SET covered_to=? WHERE scope_key=? AND covered_to=?",
-                          (window.end.isoformat(), key, window.start.isoformat()))
+                          (window.end.isoformat(), key, saved[0]))
     return result.rowcount == 1
 
 

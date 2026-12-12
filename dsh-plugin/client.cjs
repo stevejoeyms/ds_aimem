@@ -60,15 +60,45 @@ window.__ModuleLoader__.load({
       return Math.round((part / total) * 100) + '%';
     }
 
+    function mailProgress(run) {
+      if (!run) return '';
+      const parts = [({ ok: '成功', partial: '部分完成', failed: '失败' })[run.status] || '状态未知'];
+      if (run.windows_total != null) parts.push('窗口 ' + run.windows_done + '/' + run.windows_total);
+      if (run.folders_pending) parts.push('待续文件夹 ' + run.folders_pending);
+      if (run.dense_windows) parts.push('密集窗口 ' + run.dense_windows);
+      if (run.errors) parts.push('错误 ' + run.errors);
+      return parts.join('，');
+    }
+
+    function MailRunSummary({ run }) {
+      const [open, toggle] = useState(false);
+      const failures = Array.isArray(run.failures) ? run.failures.slice(0, 5) : [];
+      const days = Object.values(run.remaining_days || {}).map(Number).filter(Number.isFinite);
+      const pending = Math.max(0, ...days);
+      return h('div', { style: { marginTop: 10, fontSize: 12, color: MUTED } },
+        h('strong', { style: { color: TEXT } }, '最近邮件同步 · ' + mailProgress(run)),
+        h('div', null, '新增 ' + (run.new || 0) + ' 封',
+          pending ? '，进度最慢的文件夹剩余约 ' + pending.toFixed(1) + ' 天历史' : '',
+          run.error_type ? '，' + run.error_type : ''),
+        failures.length ? h('button', { style: S.ghost, onClick: () => toggle(!open), 'aria-expanded': open },
+          (open ? '收起' : '展开') + '失败明细') : null,
+        open ? h('ul', null, failures.map((failure, i) =>
+          h('li', { key: i }, String(failure.kind || '') + ' ' + String(failure.error || '').slice(0, 160)))) : null);
+    }
+
     function summarize(status) {
       if (!status) return '状态尚未读取。';
       const mail = status.outlook && status.outlook.enabled
         ? status.outlook.folders + ' 个已授权文件夹'
         : '未授权';
+      const run = status.outlook && status.outlook.last_run;
+      const runText = run ? '；最近邮件同步 ' + mailProgress(run) : '';
       return '结论记忆 ' + status.active + ' 条 / 候选 ' + status.candidates
         + ' 条；证据 ' + status.evidence + ' 条；向量覆盖 ' + status.embedded_active + '/' + status.active
         + '（' + pct(status.embedded_active, status.active) + '）；邮件 ' + mail
         + '；上次成功同步 ' + fmtTime(status.last_success_at)
+        + runText
+        + (status.stale_runtime ? '；注意：插件代码已更新但服务仍在跑旧代码，需要重启' : '')
         + (status.llm && status.llm.enabled ? '；LLM 已启用' : '；LLM 未启用') + '。';
     }
 
@@ -91,6 +121,8 @@ window.__ModuleLoader__.load({
         '',
         '1. 调用 sync_now(include_outlook=true)；返回 busy 就按 retry_after_ms 等一次再重试，仍然 busy 就停下说明。',
         '2. 只报告这次真实发生的变化：各来源的新增/跳过/错误数、邮件新增/已见/错误、向量补齐数、图谱变化和耗时。',
+        '   邮件回填按实际回执报告 windows_done/windows_total、caught_up 和 remaining_days。',
+        '   status 里 stale_runtime=true 时提醒我重启插件（代码改了但服务还在跑旧代码）。',
         '3. 没有变化就直接说「无变化」。',
         '4. Outlook 还没授权时，include_outlook=true 会返回 not_configured，这是预期结果，照实说一句继续。',
         '5. 不要新建或修改定时任务，也不要修改来源、授权或模型配置，不要删除任何记忆或证据。',
@@ -112,7 +144,9 @@ window.__ModuleLoader__.load({
         '第一步，先问我这三件事，一次问完，我按编号回答；能从上面状态确定的就不用重复问：',
         '1. 这次消化哪些来源：只 DSH 会话，还是再加上 Outlook 邮件？',
         '2. Outlook 从什么时候开始回填：只扫最近几天，还是给我一个开始日期？',
-        '   回填起点只能用本机命令行设置；每个文件夹每次同步只向历史推进一天，历史多的话要跑好几次增量。',
+        '   回填起点在本机配置的 email.history 里声明（absolute/interval/recent_days/all 四种模式）。',
+        '   默认每文件夹每轮最多 40 个窗口，每窗口最长 33 天。',
+        '   按 remaining_days 判断剩余进度，未完成时可再次运行增量。',
         '3. 要不要建一个每日增量任务？要的话几点跑；不要就跳过。',
         '',
         '第二步，收到回答后按顺序做，并逐项回报：',
@@ -417,6 +451,11 @@ window.__ModuleLoader__.load({
 
           error ? h(ErrorBanner, { text: error }) : null,
           notice ? h('div', { style: S.banner }, notice) : null,
+          status && status.stale_runtime ? h('div', {
+            style: { ...S.banner, borderLeft: '3px solid ' + DANGER, color: DANGER }, role: 'alert',
+          }, '插件代码在本进程启动后被修改，当前服务仍在运行旧代码（指纹 '
+            + (status.code_fingerprint || '?') + ' ≠ 磁盘 ' + (status.disk_fingerprint || '?')
+            + '）。请重启 aimem 插件或 DSH 使新代码生效；重启前同步结果可能不符合最新配置。') : null,
 
           h('section', { style: S.section },
             h('div', { style: S.sectionHead },
@@ -444,7 +483,9 @@ window.__ModuleLoader__.load({
               '上次成功同步：' + (status ? fmtTime(status.last_success_at) : '—')
               + (status && status.last_error ? '；最近错误：' + status.last_error : '')
               + '。回填起点：' + (status && status.outlook && status.outlook.history_from
-                ? status.outlook.history_from : '未设置（只扫最近 ' + (status ? status.sync_days : 3) + ' 天）') + '。')),
+                ? status.outlook.history_from : '未设置（只扫最近 ' + (status ? status.sync_days : 3) + ' 天）') + '。'),
+            status && status.outlook && status.outlook.last_run
+              ? h(MailRunSummary, { run: status.outlook.last_run }) : null),
 
           h('section', { style: S.section },
             h('div', { style: S.sectionHead },

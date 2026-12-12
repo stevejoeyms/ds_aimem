@@ -304,7 +304,7 @@ class OutlookCOMBackend(EmailBackend):
         start, end = window.start, window.end
         if (not exact_folder_path(folder) or not 1 <= limit <= 1000
                 or any(t.utcoffset() is None or t.second or t.microsecond for t in (start, end))
-                or not timedelta(0) < end - start <= timedelta(days=1)):
+                or not timedelta(0) < end - start <= timedelta(days=33)):
             raise ValueError("Invalid Outlook scan window")
         start, end = (t.astimezone(timezone.utc) for t in (start, end))
         prop = f'"{_RECEIVED_PROP}"'

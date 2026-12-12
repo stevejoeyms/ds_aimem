@@ -154,6 +154,9 @@ def _sync_email(cfg, store, backend_factory=None) -> dict:
     if not isinstance(selected, (list, tuple)) or not 0 < len(selected) <= 20 or not all(map(exact_folder_path, selected)):
         return {"status": "failed", "error_type": "InvalidFolderSelection"}
     folders = tuple(dict.fromkeys(selected))
+    if ("history" in ecfg or "folder_plans" in ecfg or "plugin_outlook_recent_days" in ecfg
+            or ("plugin_outlook_history_from" in ecfg and "plugin_outlook_identities" in ecfg)):
+        return _sync_email_backfill(cfg, store, backend_factory, folders)
     counters = ("new", "seen", "errors", "skipped_non_mail", "batches_completed", "folders_pending",
                 "recheck_batches_completed", "recheck_folders_pending", "recheck_errors", "dense_windows",
                 "folders_identity_changed", "folders_binding_invalid")
@@ -171,6 +174,125 @@ def _sync_email(cfg, store, backend_factory=None) -> dict:
     pending = total["folders_failed"] or total["folders_pending"] or total["recheck_folders_pending"]
     total["status"] = "failed" if failed == len(folders) else "partial" if pending else "ok"
     return total
+
+
+def _sync_email_backfill(cfg, store, backend_factory, folders):
+    """按预算批次回填历史：一个批次覆盖多个窗口，缺口优先。"""
+    from datetime import datetime, timezone
+
+    from .email import backfill
+    from .email.plan_spec import InvalidHistoryPlan, resolve_all
+
+    ecfg = cfg.email or {}
+    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    try:
+        plans = resolve_all(ecfg, folders, now=now,
+                            legacy_days_default=int(ecfg.get('sync_days', 3)))
+    except InvalidHistoryPlan as exc:
+        # 配置自相矛盾时整体失败，绝不猜默认值静默降级。
+        return {'status': 'failed', 'error_type': 'InvalidHistoryPlan',
+                'error_detail': str(exc), 'errors': 1, 'folders': len(folders)}
+
+    budget = backfill.budget_settings(ecfg)
+    if backend_factory is None:
+        from .email.outlook_com import OutlookCOMBackend
+        backend_factory = OutlookCOMBackend
+
+    backend = None
+    identities, identity_errors, invalid = {}, 0, 0
+    try:
+        backend = backend_factory()
+        from .email.scope import valid_folder_identity
+        bound = ecfg.get('plugin_outlook_identities')
+        for plan in plans:
+            expected = bound.get(plan.folder) if isinstance(bound, dict) else None
+            try:
+                if 'plugin_outlook_identities' in ecfg and not valid_folder_identity(expected):
+                    invalid += 1
+                    identity_errors += 1
+                    continue
+                identity = (tuple(expected) if expected
+                            else backend.folder_identity(plan.folder))
+                if not valid_folder_identity(identity) or backend.folder_identity(plan.folder) != tuple(identity):
+                    raise RuntimeError('authorized folder identity changed')
+                identities[plan.folder] = tuple(identity)
+            except Exception:
+                identity_errors += 1
+
+        usable = [p for p in plans if p.folder in identities]
+        outcome = backfill.plan_windows(store.conn, usable, identities, now=now,
+                                        budget=budget)
+        store.conn.commit()
+
+        def scan(folder, identity, window):
+            return window, backend.scan_window(folder, window, expected_identity=identity, limit=1000)
+
+        decisions = _decision_counts()
+
+        def ingest(folder, identity, window, hits, counters):
+            counters.update(skipped_non_mail=0, decisions=decisions)
+            _ingest_mail_hits(cfg, store, backend, folder, hits, counters,
+                              scoped=True, window=window, identity=identity)
+
+        stats = backfill.run_batch(store.conn, outcome, backend, identities,
+                                   scan=scan, ingest=ingest, now=now,
+                                   budget=budget)
+    except Exception as exc:
+        store.conn.rollback()
+        return {'status': 'failed', 'error_type': type(exc).__name__,
+                'errors': 1, 'folders': len(folders)}
+    finally:
+        if backend is not None:
+            try:
+                backend.close()
+            except Exception:
+                pass
+
+    from .email.migrate import pending_gaps
+    remaining = {}
+    for index, plan in enumerate(usable):
+        key = backfill._scope_key(plan, identities[plan.folder])
+        ceiling = min(plan.ceiling, now)
+        todo = max(0, (ceiling - backfill._covered_to(store.conn, key)).total_seconds())
+        todo += sum(max(0, (min(end, ceiling)-start).total_seconds())
+                    for start, end in pending_gaps(store.conn, key))
+        if todo:
+            remaining[str(index + 1)] = round(todo / 86400, 4)
+    result = {
+        'status': 'ok',
+        'folders': len(folders),
+        'folders_failed': identity_errors,
+        'folders_identity_changed': identity_errors - invalid,
+        'folders_binding_invalid': invalid,
+        # new/seen 用"实际落库量"：ingest 逐封提交，窗口后判失败也不会回滚这些邮件。
+        'new': stats.get('ingested_new', stats['new']),
+        'seen': stats.get('ingested_seen', stats['seen']),
+        'errors': stats['errors'] + identity_errors,
+        'ingest_errors': stats.get('ingest_errors', 0),
+        'skipped_non_mail': stats['skipped_non_mail'],
+        'dense_windows': stats.get('dense', 0),
+        'windows_total': stats['windows_total'],
+        'windows_done': stats['windows_done'],
+        'windows_failed': stats['windows_failed'],
+        'deferred': stats['deferred'],
+        'wall_ms': stats['wall_ms'],
+        'batches_completed': stats['windows_done'],
+        'folders_pending': len(remaining),
+        'recheck_batches_completed': stats['rechecks'],
+        'caught_up': len(usable) - len(remaining),
+        'remaining_days': remaining,
+        'decisions': decisions,
+    }
+    if stats.get('aborted'):
+        result['aborted'] = stats['aborted']
+    if stats.get('failures'):
+        # 失败必须能自解释，否则增量卡住时无从排查。
+        result['failures'] = stats['failures']
+    if result['errors'] or result['folders_pending'] or stats['deferred'] or stats['windows_failed']:
+        result['status'] = 'partial'
+    if not usable or (not result['windows_done'] and result['errors']):
+        result['status'] = 'failed'
+    return result
 
 
 def _sync_email_folder(cfg, store, backend_factory, folder, *, scoped=False, now=None):
@@ -410,16 +532,20 @@ def _decision_counts():
     return dict.fromkeys(("inserted", "blocked", "unchanged", "affected_issues"), 0)
 
 
-def promote_llm_candidates(conn, *, now: str | None = None) -> int:
+def promote_llm_candidates(conn, cfg=None, *, now: str | None = None) -> int:
     """把高置信的模型候选晋级为 active；每次 sync 都跑，幂等且可补历史。
 
     插件路径从不调用 digest()，没有这一步，llm:* 候选会永远不可召回。
     只动 llm:% 且 >= LLM_AUTO_PROMOTE 的候选，不碰规则/邮件/文档候选。
     """
+    if cfg and isinstance(cfg.quality, dict) and cfg.quality.get("enabled") is True:
+        from .promote_policy import decide
+        return decide(conn, cfg, now=now)["promote"]
     now = now or now_iso()
     cur = conn.execute(
         "UPDATE memory SET status='active', valid_from=COALESCE(valid_from, ?),"
         " updated_at=? WHERE status='candidate' AND source_type LIKE 'llm:%'"
+        " AND decay_at IS NULL AND instr(value, '<REDACTED:') = 0"
         " AND COALESCE(confidence, 0) >= ?",
         (now, now, LLM_AUTO_PROMOTE))
     conn.commit()
@@ -540,7 +666,7 @@ def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
 
     # 模型事实写入时是 candidate；DSH 插件不跑 digest()，所以在每次 sync
     # 收尾补一次幂等晋级（也补上升级前卡住的候选）。
-    summary["promoted"] = promote_llm_candidates(conn)
+    summary["promoted"] = promote_llm_candidates(conn, cfg)
 
     # 邮件增量（失败不影响 sync 结果）
     try:
@@ -626,13 +752,14 @@ def digest(cfg: Config = None) -> dict:
     conn = connect(cfg.db_path)
     init_db(conn)
     store = MemoryStore(conn, journal=backup.journaler(cfg))
+    model_count = promote_llm_candidates(conn, cfg)
     now = now_iso()
     cur = conn.execute(
         "UPDATE memory SET status='active', valid_from=COALESCE(valid_from, ?),"
         " updated_at=? WHERE status='candidate'"
-        " AND (source_type NOT LIKE 'llm:%' OR COALESCE(confidence, 0) >= ?)",
-        (now, now, LLM_AUTO_PROMOTE))
-    promoted = cur.rowcount
+        " AND source_type NOT LIKE 'llm:%'",
+        (now, now))
+    promoted = cur.rowcount + model_count
     conn.commit()
 
     merged = 0

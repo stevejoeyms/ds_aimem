@@ -27,3 +27,5 @@ dist/
 *.whl
 *.onnx
 prompt-preferences.json
+
+*.pre-v5

@@ -12,6 +12,7 @@ import re
 import sqlite3
 
 from .db import fts_delete, fts_insert
+from .redact import redact
 from .util import clip, now_iso, stable_id
 
 _VALID_STATUS = ("candidate", "active", "superseded", "retracted", "rejected")
@@ -33,10 +34,12 @@ class MemoryStore:
     def add_evidence(self, *, kind, source_type, source_id, locator="", speaker="",
                      ts="", excerpt="", content_hash="") -> str:
         eid = stable_id("ev", source_type, source_id, locator, content_hash or clip(excerpt, 64))
+        # 凭据脱敏：证据落库即不可还原。指纹仍用原文 content_hash，保持幂等。
+        excerpt = clip(redact(excerpt), 600)
         cur = self.conn.execute(
             "INSERT OR IGNORE INTO evidence(evidence_id, kind, source_type, source_id, locator,"
             " speaker, ts, excerpt, content_hash, created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (eid, kind, source_type, source_id, locator, speaker, ts, clip(excerpt, 600),
+            (eid, kind, source_type, source_id, locator, speaker, ts, excerpt,
              content_hash, now_iso()),
         )
         if cur.rowcount and excerpt:   # 证据全文索引（原始归档层可检索）
@@ -58,7 +61,9 @@ class MemoryStore:
                    status="candidate", confidence=0.5, source_type, source_id=None,
                    evidence_id=None, note=None, batch_id=None, extractor_version=None, commit=True):
         """返回 (memory_id, inserted, status)。同事实重复写入幂等；撤回后不复活。"""
-        value = clip(value, 300)
+        # 凭据脱敏在确定性 ID 之前：同一凭据始终落到同一个 <REDACTED:xxxx> 标签。
+        value = clip(redact(value), 300)
+        note = redact(note)
         mid = stable_id("mem", subject, predicate, value, scope)
         now = now_iso()
         row = self.conn.execute("SELECT * FROM memory WHERE memory_id=?", (mid,)).fetchone()

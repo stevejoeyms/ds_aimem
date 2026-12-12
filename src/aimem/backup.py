@@ -31,19 +31,16 @@ def journal_path(home) -> Path:
 
 
 def journaler(cfg):
-    """返回 journal(type, memory_id, note=None, **extra) 闭包；写失败绝不影响主流程。"""
+    """返回 journal(type, memory_id, note=None, **extra) 闭包；写失败向调用者报告。"""
     def _journal(event_type, memory_id, note=None, **extra):
-        try:
-            if event_type not in EVENT_TYPES:
-                return
-            rec = {"ts": now_iso(), "type": str(event_type), "memory_id": str(memory_id)}
-            if note:
-                rec["note"] = str(note)[:200]
-            rec.update(extra)
-            with open(journal_path(cfg.home), "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        if event_type not in EVENT_TYPES:
+            return
+        rec = {"ts": now_iso(), "type": str(event_type), "memory_id": str(memory_id)}
+        if note:
+            rec["note"] = str(note)[:200]
+        rec.update(extra)
+        with open(journal_path(cfg.home), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     return _journal
 
 

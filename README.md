@@ -38,3 +38,7 @@ aimem graph --node "报价系统" --rel "依赖" --depth 2 --evidence-only
 - 插件的模型抽取默认不发送会话；开启还需要逐来源允许。引用进对话的摘录会随该对话发送给模型、保存或分享，不能再视为只留在本机。
 - 备份与审计日志都可能含敏感信息。请按技术方案单独保护，不要上传到 GitHub，也不要把同盘副本当成异机备份。
 - 本项目按 [MIT 许可证](LICENSE) 发布；宿主和第三方依赖遵循各自许可。
+
+## 0.1.27 源码更新
+
+本版增加 v4 数据库升级备份、写入脱敏、可选 q1 评分、Outlook 历史分批同步、最近邮件回执与运行时代码检查。升级及降级步骤、配置示例、构建依赖见 [插件说明](dsh-plugin/README.md)。本机验证与待验收项目见 [OpenSpec 记录](openspec/changes/harden-memory-sync/verification.md)。

@@ -3,13 +3,23 @@
 v2（0.1.1）新增：memory.batch_id / extractor_version（批次纠错）、
 entity_alias（实体归一）、conflict（矛盾挂起）、llm_extract_state（防重）、
 memory_embedding / query_cache（语义召回）。旧库 init_db 时自动迁移。
+v5（0.1.27）新增：memory.quality / quality_at / decay_at（自动裁决与 TTL）、
+review_decision（无人工评审的裁决审计）。全部为 ADD COLUMN / CREATE TABLE，
+不重建 memory 表，不破坏既有 CHECK 与索引。
 """
 from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
+
+# 自动裁决新增列（幂等 ADD COLUMN；旧库在 init_db 时补齐）
+_MEMORY_EXTRA_COLUMNS = (
+    ("quality", "REAL"),
+    ("quality_at", "TEXT"),
+    ("decay_at", "TEXT"),
+)
 
 DDL = """
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -33,12 +43,23 @@ CREATE TABLE IF NOT EXISTS memory (
   updated_at  TEXT,
   note        TEXT,
   batch_id    TEXT,
-  extractor_version TEXT
+  extractor_version TEXT,
+  quality REAL, quality_at TEXT, decay_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_memory_status ON memory(status);
 CREATE INDEX IF NOT EXISTS idx_memory_scope  ON memory(scope);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_fact ON memory(subject, predicate, value, scope);
 CREATE INDEX IF NOT EXISTS idx_memory_batch ON memory(batch_id);
+
+CREATE TABLE IF NOT EXISTS review_decision (
+  memory_id  TEXT PRIMARY KEY,
+  action     TEXT NOT NULL CHECK (action IN ('promote','weak','reject','expire')),
+  quality    REAL,
+  reason     TEXT,
+  policy_ver TEXT NOT NULL,
+  decided_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_review_decision_action ON review_decision(action, decided_at);
 
 CREATE TABLE IF NOT EXISTS evidence (
   evidence_id  TEXT PRIMARY KEY,
@@ -188,26 +209,43 @@ def connect(db_path) -> sqlite3.Connection:
     return conn
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    """v1 -> v2：给已存在的 memory 表补列（幂等）。"""
-    try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(memory)")}
-        for col in ("batch_id", "extractor_version"):
-            if col not in cols:
-                conn.execute("ALTER TABLE memory ADD COLUMN %s TEXT" % col)
-    except Exception:
-        pass
-
-
 def init_db(conn: sqlite3.Connection) -> None:
-    # 先迁移再 executescript：DDL 里的 idx_memory_batch 依赖 batch_id 列，
-    # 旧 v1 库必须先 ALTER 补列（全新库无 memory 表，_migrate 自动 no-op）
-    _migrate(conn)
-    conn.executescript(DDL)
-    conn.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
-        (SCHEMA_VERSION,))
-    conn.commit()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone():
+        row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        if row and int(row[0]) > int(SCHEMA_VERSION):
+            raise ValueError("Unsupported newer aimem schema")
+        if row and int(row[0]) < 5:
+            filename = conn.execute("PRAGMA database_list").fetchone()[2]
+            if filename:
+                _backup_before_upgrade(conn, Path(filename))
+    # SQLite executescript commits pending transactions, so build one atomic script.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(memory)")}
+    extra = (("batch_id", "TEXT"), ("extractor_version", "TEXT")) + _MEMORY_EXTRA_COLUMNS
+    alters = "".join(f"ALTER TABLE memory ADD COLUMN {name} {typ};"
+                     for name, typ in extra if cols and name not in cols)
+    with conn:
+        conn.executescript("BEGIN IMMEDIATE;" + alters + DDL)
+        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
+                     (SCHEMA_VERSION,))
+
+
+def _backup_before_upgrade(conn, path):
+    import os
+    import tempfile
+    from contextlib import closing
+    target = path.with_name(path.name + ".pre-v5")
+    if target.is_file() and target.stat().st_size > 0:
+        return
+    if conn.in_transaction:
+        raise RuntimeError("Commit before upgrading aimem")
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    os.close(fd)
+    try:
+        with closing(sqlite3.connect(name)) as dest:
+            conn.backup(dest)
+        os.replace(name, target)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def fts_delete(conn: sqlite3.Connection, memory_id: str) -> None:

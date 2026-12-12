@@ -189,8 +189,12 @@ test('digest entries open a new session with the prompt and never submit', async
   const incr = starts[1][1].prompt;
   assert.match(init, /第一次消化/);
   assert.match(init, /sync_now/);
+  assert.match(init, /每文件夹每轮最多 40 个窗口/);
+  assert.match(init, /remaining_days/);
   assert.match(incr, /增量消化/);
   assert.match(incr, /sync_now\(include_outlook=true\)/);
+  assert.match(incr, /windows_done\/windows_total/);
+  assert.match(incr, /stale_runtime=true/);
   for (const prompt of [init, incr]) {
     assert.doesNotMatch(prompt, /CAC/, 'no customer name');
     assert.doesNotMatch(prompt, /20\d\d-\d\d-\d\d/, 'no hard-coded date');
@@ -375,4 +379,54 @@ test('a pin missing from the catalog stays visible and selectable', async () => 
   const orphan = choices.find(([value]) => value === 'openrouter|deepseek/deepseek-chat');
   assert.ok(orphan, 'the pinned route keeps its option');
   assert.match(orphan[1], /不在当前列表/);
+});
+
+test('status surfaces stale runtime and the latest mail run with expandable failures', async () => {
+  const { plugin } = loadPlugin(React);
+  const { ctx, registrations } = fakeContext();
+  plugin.apply(ctx);
+  const main = registrations.find(entry => entry.options.name === 'main');
+  const stale = {
+    ...status,
+    stale_runtime: true,
+    code_fingerprint: 'running123',
+    disk_fingerprint: 'disk456',
+    outlook: {
+      ...status.outlook,
+      last_run: {
+        status: 'partial', windows_total: 12, windows_done: 8, windows_failed: 1,
+        caught_up: 4, folders_pending: 5, remaining_days: { Inbox: 12.5, Archive: 2 },
+        est_rounds_remaining: 3, errors: 1, new: 7, dense_windows: 2, wall_ms: 12500,
+        failures: [{ folder: 'Inbox', kind: 'timeout', error: 'request timed out' }],
+      },
+    },
+  };
+  const api = {
+    status: async () => stale,
+    models: async () => catalog,
+    saveLlm: async payload => payload,
+    startDigest: async () => ({ message: '' }),
+  };
+  let tree;
+  await act(async () => {
+    tree = TestRenderer.create(React.createElement(main.component, { api }));
+  });
+  let text = JSON.stringify(tree.toJSON());
+  assert.match(text, /插件代码在本进程启动后被修改/);
+  assert.match(text, /running123/);
+  assert.match(text, /disk456/);
+  assert.match(text, /最近邮件同步/);
+  assert.match(text, /窗口 8\/12/);
+  assert.match(text, /剩余约 12\.5 天历史/);
+  assert.doesNotMatch(text, /历史已追平/);
+  assert.match(text, /密集窗口 2/);
+  assert.doesNotMatch(text, /request timed out/);
+
+  const failures = tree.root.findAllByType('button')
+    .find(button => JSON.stringify(button.props.children).includes('展开失败明细'));
+  assert.ok(failures);
+  await act(async () => { failures.props.onClick(); });
+  text = JSON.stringify(tree.toJSON());
+  assert.match(text, /request timed out/);
+  assert.match(text, /收起失败明细/);
 });

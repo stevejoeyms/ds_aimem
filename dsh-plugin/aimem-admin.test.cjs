@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const { pathToFileURL } = require('node:url');
 
 const moduleFile = path.join(__dirname, 'aimem-admin.js');
-const python = 'C:/dshpkg/DSH-Portable/app/resources/runtime/primary-runtime/dependencies/python/python.exe';
+const python = process.env.AIMEM_TEST_PYTHON;
 const packagedRoot = process.env.AIMEM_PACKAGED_ROOT;
 const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py') : '';
 
@@ -98,15 +98,25 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
   });
 
   test('real runner reads status and writes the LLM block', {
-    skip: !packagedRoot || !existsSync(python) || !existsSync(pluginRuntime),
-  }, async () => {
-    process.env.AIMEM_HOME = 'C:/Users/24029/Desktop/TMP_DSH/work/aimem-test-home';
-    process.env.DSH_HOME = 'C:/Users/24029/.dsh';
+    skip: !packagedRoot || !python || !existsSync(python) || !existsSync(pluginRuntime),
+  }, async t => {
+    const fs = require('node:fs');
+    const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'aimem-admin-'));
+    const previous = { ...process.env };
+    t.after(() => {
+      for (const key of ['AIMEM_HOME', 'DSH_HOME']) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    process.env.AIMEM_HOME = path.join(dir, 'aimem');
+    process.env.DSH_HOME = path.join(dir, 'dsh');
     const launch = () => ({ command: python, args: ['-I', '-S', '-B', pluginRuntime] });
     const run = mod.createAdminRunner(launch);
     const status = await run('status', undefined, signal);
     assert.equal(status.ok, true);
-    assert.equal(status.version, '0.1.26');
+    assert.equal(status.version, require('./package.json').version);
     assert.deepEqual(Object.keys(status.llm).sort(),
       ['allowed_sources', 'bridge', 'default', 'enabled', 'model']);
     const written = await run('saveLlm', {

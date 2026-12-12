@@ -27,6 +27,8 @@ import threading
 import time
 
 from aimem.config import Config
+from aimem import runtime_freshness
+runtime_freshness.memory_fingerprint()
 from aimem.mcp_server import Api, _ensure_utf8, build_server
 from aimem.sync_lock import SyncBusy, sync_lock
 
@@ -141,7 +143,9 @@ def _sync_and_record(cfg):
                              if k in ("status", "new", "seen", "skipped_non_mail", "errors", "error_type",
                                       "decisions", "folders", "folders_failed", "folders_pending", "batches_completed",
                                       "recheck_folders_pending", "recheck_batches_completed", "recheck_errors",
-                                      "dense_windows", "folders_identity_changed", "folders_binding_invalid")}
+                                      "dense_windows", "folders_identity_changed", "folders_binding_invalid",
+                                      "windows_total", "windows_done", "windows_failed", "ingest_errors",
+                                      "caught_up", "remaining_days", "wall_ms", "deferred", "aborted", "failures")}
         report["dreaming"] = s["dreaming"]
         # Model extraction is opt-in through config; report counters, never text.
         if s.get("llm"):
@@ -632,7 +636,7 @@ class LocalApi(Api):
         counts = self.store.counts()
         folders = self._outlook_folders()
         snap = preferences.load(self.cfg)
-        return {"counts": counts, "maintenance": read(self.conn), "plugin": {
+        return {"counts": counts, "maintenance": read(self.conn), **runtime_freshness.freshness(self.conn), "plugin": {
                 "configured": prepared, "sources": sorted(self.cfg.sources),
                 "outlook_sync": False, "outlook_sync_mode": "explicit_per_run",
                 "outlook_access": _outlook_access(self.cfg.email),
@@ -914,7 +918,7 @@ def admin_status() -> dict:
     home = cfg.home
     db_path = Path(cfg.db_path)
     status: dict = {
-        "ok": True, "version": "0.1.26", "home": str(home), "db": db_path.is_file(),
+        "ok": True, "version": "0.1.27", "home": str(home), "db": db_path.is_file(),
         "memories": {}, "active": 0, "candidates": 0, "evidence": 0,
         "embedded_active": 0, "embedding_model": "", "conflicts": 0,
         "last_success_at": None, "last_attempt_at": None, "last_error": None,
@@ -963,6 +967,19 @@ def admin_status() -> dict:
                     " FROM plugin_sync_receipt WHERE id=1").fetchone()
                 if row:
                     status["last_success_at"], status["last_attempt_at"], status["last_error"] = row
+                    from sync_receipt import read
+                    try:
+                        mail = (read(conn)["latest"] or {}).get("outlook")
+                    except (ValueError, AttributeError, TypeError):
+                        mail = None
+                    if isinstance(mail, dict) and mail.get("status") != "disabled":
+                        status["outlook"]["last_run"] = mail
+            if _table_exists(conn, "meta"):
+                fp = conn.execute("SELECT value FROM meta WHERE key='runtime_code_fingerprint'").fetchone()
+                if fp:
+                    disk = runtime_freshness.disk_fingerprint()
+                    status.update(stale_runtime=fp[0] != disk, code_fingerprint=fp[0][:8],
+                                  disk_fingerprint=disk[:8])
             status["embedding"]["ready"] = bool(status["embedding_model"])
         finally:
             conn.close()
@@ -1223,6 +1240,7 @@ def create_server(api: LocalApi | None = None):
 def main():
     _ensure_utf8()
     server, api = create_server()
+    runtime_freshness.record_startup(api.conn)
     maybe_start_passive_sync(api.cfg)
     monitor = IdleSyncMonitor()
     monitor.start()

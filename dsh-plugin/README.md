@@ -1,4 +1,4 @@
-# aimem · DeepSeek Harness 本地个人记忆 0.1.23
+# aimem · DeepSeek Harness 本地个人记忆 0.1.27
 
 拟验收环境：Windows x64、DeepSeek Harness Desktop 0.2.2-rc.5。单文件包带 MCP、SQLite 检索、图谱和本地 BGE，复用 Harness Python 3.12。包内不含个人数据库、邮件、历史或密钥。
 
@@ -18,12 +18,12 @@
 
 ## 导入与使用
 
-1. **全新安装**：Harness → 插件 → 添加插件 → 安装第三方插件，填写 `local-aimem-memory-0.1.23.tgz` 的绝对路径，不用解压。
+1. **全新安装**：Harness → 插件 → 添加插件 → 安装第三方插件，填写 `aimem-memory-0.1.27-win-x64.tgz` 的绝对路径，不用解压。
 2. **覆盖升级（避免 Windows 文件占用 `EPERM`）**：完全退出 DSH Desktop 后执行（或先在 UI 卸载旧版、重启 Desktop 后再装新包）：
 
    ```powershell
    dsh plugin --profile desktop remove @local/aimem-memory
-   dsh plugin --profile desktop add '<绝对路径>\local-aimem-memory-0.1.23.tgz'
+   dsh plugin --profile desktop add '<绝对路径>\aimem-memory-0.1.27-win-x64.tgz'
    ```
 
 3. 打开左侧「本地记忆」面板；先看状态，再决定「初始化消化」或「增量消化」。
@@ -100,3 +100,11 @@
 > 请做一次本地记忆的增量消化，直接执行，不用问我。调用一次 sync_now(include_outlook=true)；返回 busy 就按 retry_after_ms 等一次再重试。只报告各来源与邮件的新增/跳过/错误数、向量补齐数、图谱变化和耗时；没有变化就说「无变化」。不要新建或修改定时任务，也不要删除任何记忆或证据。
 
 真正完成看同步回执及落库，不看模型回复。导入、卸载均不管理日程，也不删除本地数据库。
+## 0.1.27 升级与验证
+
+- 先停止旧版 MCP，备份整个个人目录。首次打开旧版 v4 文件库会在同目录创建 SQLite 快照 `memory.db.pre-v5`，追加质量分列及裁决表。快照可能含旧凭据，按原库敏感级别保管。降级时先停服务，保留现有库和 WAL，恢复升级前完整备份。不要用旧进程打开新库。
+- 新写入的 memory.value、note、evidence.excerpt 及其全文索引会遮盖可识别的长密钥赋值、常见裸密钥和完整 PEM 私钥。规则无法识别全部格式，不会清洗旧库、原始日志、附件或其他派生数据。曾泄露的密钥应轮换。
+- 保留默认 0.9 规则。配置文件增加 `"quality":{"enabled":true}` 可选择 q1。只对模型候选按置信度、谓词、证据、重复和来源评分，默认 0.68 起晋级、0.50 以下否决、中间待审 30 天，到期在启用 q1 的同步中撤回。待审不会作为 active 结论召回。review_decision 保存最近裁决。可调用 `promote_policy.decide(conn, cfg, dry_run=True)` 预览。
+- 仅显式授权并调用 include_outlook 时回填。通过本机 select 绑定身份和历史起点，默认每文件夹 40 窗，每窗最多 33 天，每轮在窗口间检查 240 秒和 3 次错误预算。截断会缩窗，单封失败保留窗口待重试，持续失败需排查。无身份绑定的旧 history_from 配置保留旧路径。高级配置 email.history 支持 recent_days（days）、absolute 或 all（from）、interval（from 和 to，左闭右开），时间须有时区且分钟对齐。email.folder_plans 可按授权路径覆盖。重新选择或撤销授权会清除自定义历史范围。
+- 面板保留最近一次邮件回执。stale_runtime 为真时请重启插件或 DSH。仅更换 Python 文件不会触发自动重启。
+- Windows 构建仍需 build-assets 的 site-packages、local-embed/bin、local-embed/models、licenses 和 requirements-win-amd64-py312.lock。使用 MCP 1.28 至 1.x，执行 `python dsh-plugin/build_release.py`。解包后将 AIMEM_PACKAGED_ROOT 指到 package，AIMEM_TEST_PYTHON 指到 Harness Python 3.12，再从 dsh-plugin 执行 `node --test` 覆盖真实 admin 子进程。

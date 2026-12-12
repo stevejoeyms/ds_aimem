@@ -34,6 +34,9 @@ for target, source in {'locale': here/'locale', 'src/aimem': repo/'src/aimem', '
         if target == 'vendor' and relative.parts[0].lower() in {'scripts', 'bin', 'share'}:
             continue
         files[f'{target}/{relative.as_posix()}'] = p
+mcp_versions = [name.split('/')[1] for name in files if re.fullmatch(r'vendor/mcp-[^/]+\.dist-info/METADATA', name)]
+if len(mcp_versions) != 1 or not re.fullmatch(r'mcp-1\.(?:2[89]|[3-9]\d|\d{3,})\.\d+\.dist-info', mcp_versions[0]):
+    raise ValueError("Build requires exactly one vendored mcp>=1.28,<2")
 files['licenses/python-lock.txt'] = assets/'requirements-win-amd64-py312.lock'
 for required in ('vendor/mcp/__init__.py', 'embed/bin/llama-server.exe', 'embed/bge-small-zh-v1.5-q8_0.gguf', 'licenses/PROVENANCE.md'):
     assert required in files, required

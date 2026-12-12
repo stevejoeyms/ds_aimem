@@ -33,6 +33,7 @@ class Config:
     db_path: Path = None  # type: ignore[assignment]
     tokenizer: str = "auto"                # auto -> jieba 可用则用，否则 bigram
     auto_promote_threshold: float = 0.0    # 0 = 全自动生效；仅配置文件/CLI，面板不再写
+    quality: dict = field(default_factory=dict)
     email_auto_promote: bool = True
     max_body_chars: int = 8000
     sources: dict = field(default_factory=lambda: {
@@ -117,6 +118,7 @@ class Config:
             "db_path": str(self.db_path),
             "tokenizer": self.tokenizer,
             "auto_promote_threshold": self.auto_promote_threshold,
+            "quality": self.quality,
             "email_auto_promote": self.email_auto_promote,
             "max_body_chars": self.max_body_chars,
             "sources": self.sources,

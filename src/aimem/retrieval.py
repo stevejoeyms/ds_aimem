@@ -122,8 +122,14 @@ def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
     if not lim:
         return []
     fetch_lim = min(MAX_HITS, lim * 4) if max_per_source is not None else lim
-    conn.create_function("aimem_literal", 2, _literal, deterministic=True)
-    conn.create_function("aimem_all_terms", 2, _all_terms, deterministic=True)
+    # SQLite refuses to replace a function while another cursor is active.
+    try:
+        conn.execute("SELECT aimem_literal('', ''), aimem_all_terms('', '')").fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such function" not in str(exc):
+            raise
+        conn.create_function("aimem_literal", 2, _literal, deterministic=True)
+        conn.create_function("aimem_all_terms", 2, _all_terms, deterministic=True)
     filters, args = _visibility(conn, source_type, source_id)
     if session_messages_only:
         filters += " AND e.kind='session_message'"

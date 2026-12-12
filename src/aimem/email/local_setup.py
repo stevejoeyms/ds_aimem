@@ -130,6 +130,9 @@ def select_folders(path, folders, history_from, backend_factory):
     finally:
         backend.close()
     email = data.setdefault('email', {})
+    # An explicit grant replaces any older absolute or per-folder history intent.
+    for key in ('history', 'folder_plans', 'plugin_outlook_recent_days'):
+        email.pop(key, None)
     email['plugin_outlook_folders'] = folders
     email['plugin_outlook_identities'] = identities
     email['plugin_outlook_enabled'] = True
@@ -150,7 +153,7 @@ def revoke_folders(path):
     email = data.setdefault('email', {})
     email['plugin_outlook_enabled'] = False
     for key in ('plugin_outlook_folders', 'plugin_outlook_folder', 'plugin_outlook_history_from',
-                'plugin_outlook_identities'):
+                'plugin_outlook_identities', 'history', 'folder_plans', 'plugin_outlook_recent_days'):
         email.pop(key, None)
     _replace_config(path, original, data)
     return {'status': 'revoked', 'outlook_sync': False}
