@@ -328,6 +328,8 @@ export function createLlmBridge(ctx, options = {}) {
           resolve()
         })
       })
+      // The host owns the lifetime. An idle bridge must not keep headless DSH alive.
+      server.unref()
       const address = server.address()
       return `http://127.0.0.1:${address.port}`
     },

@@ -72,9 +72,9 @@ def normalized(text):
 def valid_id(value):
     try:
         if len(value) == 15:
-            datetime.date.fromisoformat("19" + value[6:12])
+            datetime.date(1900 + int(value[6:8]), int(value[8:10]), int(value[10:12]))
             return True
-        datetime.date.fromisoformat(value[6:14])
+        datetime.date(int(value[6:10]), int(value[10:12]), int(value[12:14]))
         weights = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
         return (
             "10X98765432"[sum(int(n) * w for n, w in zip(value, weights)) % 11]

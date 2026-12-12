@@ -29,3 +29,7 @@ P1-2 至 P1-5，PYTHONPATH=src python -m aimem.tests.recall_benchmark。基线 3
 60 会话下单快照增长约 27.5%，不计 WAL、文件系统和迁移前备份。重复导入与改名不增加正文 blob，新增出处仍占空间。全文后备匹配需解压扫描，未验证长期大库。test_retained 的 AC-M3 同名项目新记录默认排第一，明确旧项目路径或日期时旧记录由第 2 升至第 1；只给目录名不调整。旧邮件晚入库按发生时间，明确日期可提前。检索阶段无需重述背景即可取得相邻发言，但模型的回答质量、追问轮数和真实使用效果未验证。
 
 Windows 补验保留 DSH 真实后台总结接收端、配置保存、入口布局、撤销授权后同步、连续空闲、真实 BGE 与跨会话回答。需检查生效模型、实际接收、独立盲审、发布描述与归档，未运行不得当作通过。
+
+## 追加 AC-M1 上游实测
+2026-12-12 执行 python integration/summary_host.py。真实 DSH 0.2.2-rc.5 headless 加载生产 createLlmBridge，隔离 HOME 和模拟 SSE 上游。由合成 DSH 记录触发 scheduler.sync，跟随模型及显式固定路由分别调用事实提取和实体关系提取。上游四份完整请求分别包含八种代号，无八类原值。同号不同格式一致，两位客户可区分。每次落库 1 条决策、2 个实体和 1 条关系。直连与故障重试见 test_private_summary.py。未接真实客户数据、未评估真实模型的总结准确率。
+第一次捕获全部请求但 headless 在 35 秒超时。修正闲置桥监听器生命周期后正常退出。同步 ds_privacy 0aa3f26 日期校验。再跑 core 230 通过 1 跳过，plugin 40 通过，Node 29 通过 1 跳过。现有 SQLite ResourceWarning 仍见于 core。未跑 Python 3.10 实机。
