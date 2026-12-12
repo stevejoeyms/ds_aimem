@@ -98,7 +98,7 @@ class Api:
             return None
         m = self.store.get(memory_id)
         # Defensive check if a concurrent writer linked Outlook after the first SELECT.
-        if not m or is_outlook(m["source_type"]) or any(
+        if not m or m["status"] in ("retracted", "rejected") or is_outlook(m["source_type"]) or any(
                 is_outlook(e["source_type"]) for e in m.get("evidence", [])):
             return None
         return m

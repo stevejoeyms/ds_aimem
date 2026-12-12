@@ -80,6 +80,8 @@ def _record_decisions(conn, events, summary):
 def _process_session(store, conn, session, source, key, stat, cfg, batch_id,
                       llm_ok, llm_tasks=None, skip: int = 0):
     # 工具统计是 (path, tool) 的绝对值，始终按整份会话算，避免增量时被截断。
+    from . import retained
+    original = session
     tools = session.tool_counts
     if skip > 0:
         # 只处理游标之后的新消息：证据/候选/决策都不重复产生。
@@ -90,6 +92,8 @@ def _process_session(store, conn, session, source, key, stat, cfg, batch_id,
             session.project = key
         if not session.scope or session.scope == "global":
             session.scope = scope_from_path(key)
+    session = replace(session, messages=[
+        m for m in session.messages if not (m.is_human and retained.blocked(conn,source,content_hash(m.text)))])
     events = []
     for m in session.human_messages:
         eid = store.add_evidence(kind="session_message", source_type=source,
@@ -99,6 +103,8 @@ def _process_session(store, conn, session, source, key, stat, cfg, batch_id,
         event = _decision_from_session(cfg, session, source, m, eid)
         if event is not None:
             events.append(event)
+    if source in AI_LOG_SOURCES - DOC_SOURCES and source in cfg.sources:
+        retained.archive(conn, original, source, key)
     _record_decisions(conn, events, stat["decisions"])
     drafts = extract_candidates(session)
     if source in DOC_SOURCES and session.human_messages:

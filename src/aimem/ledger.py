@@ -257,10 +257,9 @@ class MemoryStore:
         q = (query or "").strip()
         if not q:
             return []
-        conds, params = [], []
-        if source_type:
-            conds.append("e.source_type = ?")
-            params.append(source_type)
+        from .retrieval import _visibility
+        visible, params = _visibility(self.conn, source_type, None)
+        conds = ["1=1" + visible]
         rows: list = []
         toks = self._tokenize(q)
         if toks:
@@ -276,11 +275,8 @@ class MemoryStore:
             except _sq.OperationalError:
                 rows = []
         if not rows:
-            sql = "SELECT * FROM evidence e WHERE e.excerpt LIKE ?"
-            params2 = ["%" + q + "%"]
-            if source_type:
-                sql += " AND e.source_type = ?"
-                params2.append(source_type)
+            sql = "SELECT * FROM evidence e WHERE e.excerpt LIKE ?" + visible
+            params2 = ["%" + q + "%", *params]
             sql += " ORDER BY e.created_at DESC LIMIT ?"
             params2.append(limit)
             rows = [dict(r) for r in self.conn.execute(sql, params2)]

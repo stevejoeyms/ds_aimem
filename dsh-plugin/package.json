@@ -1,10 +1,10 @@
 {
   "name": "@local/aimem-memory",
-  "version": "0.1.27",
+  "version": "0.1.28",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Local personal memory for DeepSeek Harness",
+  "description": "记住长期偏好，按话题找回过去的选择、原因和会话出处。后台总结仅处理已授权来源。",
   "exports": {
     ".": "./index.js",
     "./client": "./client.cjs",

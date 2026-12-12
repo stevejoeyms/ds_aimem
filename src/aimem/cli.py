@@ -259,6 +259,7 @@ def main(argv=None) -> int:
         from . import backup
         conn = connect(cfg.db_path)
         init_db(conn)
+        from . import preferences
         store = MemoryStore(conn, journal=backup.journaler(cfg))
         if args.rop == "list":
             rows = store.pending(args.limit) if args.status == "candidate" else [
@@ -281,6 +282,7 @@ def main(argv=None) -> int:
             fn = {"promote": store.promote, "reject": store.reject,
                   "retract": store.retract}[args.action]
             ok = fn(args.id, note=args.note)
+            preferences.write(cfg, conn)
             print("%s %s: %s" % (args.action, args.id, "ok" if ok else "no-op"))
             return 0
         if args.rop == "approve":
@@ -290,6 +292,7 @@ def main(argv=None) -> int:
                         not args.source or r["source_type"] == args.source):
                     if store.promote(r["memory_id"]):
                         n += 1
+            preferences.write(cfg, conn)
             print("promoted %d" % n)
             return 0
         if args.rop == "conflicts":
@@ -338,6 +341,7 @@ def main(argv=None) -> int:
             for r in rows:
                 if store.retract(r["memory_id"], note="batch-retract:" + args.id):
                     n += 1
+            preferences.write(cfg, conn)
             print("batch %s: retracted %d / %d" % (args.id, n, len(rows)))
             return 0
         return 0
@@ -441,12 +445,8 @@ def main(argv=None) -> int:
             return 0
         ids = [r[0] for r in conn.execute(
             "SELECT evidence_id FROM evidence WHERE " + eligible, (cutoff,))]
-        for eid in ids:
-            conn.execute("DELETE FROM memory_evidence WHERE evidence_id=?", (eid,))
-            for rid in [r[0] for r in conn.execute(
-                    "SELECT rowid FROM evidence_fts WHERE evidence_id=?", (eid,))]:
-                conn.execute("DELETE FROM evidence_fts WHERE rowid=?", (rid,))
-            conn.execute("DELETE FROM evidence WHERE evidence_id=?", (eid,))
+        from . import retained
+        retained.prune(cfg,conn,ids)
         conn.commit()
         print("pruned %d evidence rows（记忆保留，仅清原始证据）" % len(ids))
         return 0

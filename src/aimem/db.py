@@ -1,5 +1,6 @@
 """SQLite 连接与 schema。WAL 模式；FTS5 用 unicode61 + 预分词。
 
+v6：留存去重会话、邻接引用及清理标记，升级前备份旧库。
 v2（0.1.1）新增：memory.batch_id / extractor_version（批次纠错）、
 entity_alias（实体归一）、conflict（矛盾挂起）、llm_extract_state（防重）、
 memory_embedding / query_cache（语义召回）。旧库 init_db 时自动迁移。
@@ -12,7 +13,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_VERSION = "5"
+SCHEMA_VERSION = "6"
 
 # 自动裁决新增列（幂等 ADD COLUMN；旧库在 init_db 时补齐）
 _MEMORY_EXTRA_COLUMNS = (
@@ -214,26 +215,27 @@ def init_db(conn: sqlite3.Connection) -> None:
         row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
         if row and int(row[0]) > int(SCHEMA_VERSION):
             raise ValueError("Unsupported newer aimem schema")
-        if row and int(row[0]) < 5:
+        if row and int(row[0]) < int(SCHEMA_VERSION):
             filename = conn.execute("PRAGMA database_list").fetchone()[2]
             if filename:
-                _backup_before_upgrade(conn, Path(filename))
+                _backup_before_upgrade(conn, Path(filename), int(row[0]))
     # SQLite executescript commits pending transactions, so build one atomic script.
+    from . import retained
     cols = {r[1] for r in conn.execute("PRAGMA table_info(memory)")}
     extra = (("batch_id", "TEXT"), ("extractor_version", "TEXT")) + _MEMORY_EXTRA_COLUMNS
     alters = "".join(f"ALTER TABLE memory ADD COLUMN {name} {typ};"
                      for name, typ in extra if cols and name not in cols)
     with conn:
-        conn.executescript("BEGIN IMMEDIATE;" + alters + DDL)
+        conn.executescript("BEGIN IMMEDIATE;" + alters + DDL + retained.DDL)
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?)",
                      (SCHEMA_VERSION,))
 
 
-def _backup_before_upgrade(conn, path):
+def _backup_before_upgrade(conn, path, version):
     import os
     import tempfile
     from contextlib import closing
-    target = path.with_name(path.name + ".pre-v5")
+    target = path.with_name(path.name + (".pre-v5" if version < 5 else ".pre-v6"))
     if target.is_file() and target.stat().st_size > 0:
         return
     if conn.in_transaction:

@@ -130,11 +130,12 @@ def query(conn: sqlite3.Connection, *, node=None, rel=None, depth=1, limit=80,
                 if entity_key(n["name"].rsplit(".", 1)[-1]) == entity_key(node))
         if not seed:
             return {"nodes": [], "edges": []}
+    from .retrieval import revocation_filter
     base = """ FROM graph_edge g LEFT JOIN memory m ON m.memory_id=g.memory_id
         WHERE (COALESCE(g.memory_id,'')='' OR m.status IN ('active'"""
     base += ",'superseded'" if history else ""
     base += (")) AND (COALESCE(g.evidence_id,'')='' OR EXISTS "
-             "(SELECT 1 FROM evidence ev WHERE ev.evidence_id=g.evidence_id))")
+             "(SELECT 1 FROM evidence e WHERE e.evidence_id=g.evidence_id" + revocation_filter() + "))")
     if exclude_outlook:
         from .retrieval import no_outlook_memory_sql, no_outlook_sql
         base += (" AND (COALESCE(g.memory_id,'')='' OR (" + no_outlook_memory_sql() + "))"

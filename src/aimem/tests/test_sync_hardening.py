@@ -52,7 +52,7 @@ class SyncHardening(unittest.TestCase):
         saved = sqlite3.connect(str(self.cfg.db_path) + ".pre-v5")
         self.addCleanup(saved.close)
         self.assertEqual(saved.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0], "4")
-        self.conn.execute("UPDATE meta SET value='6' WHERE key='schema_version'")
+        self.conn.execute("UPDATE meta SET value='7' WHERE key='schema_version'")
         with self.assertRaises(ValueError):
             db.init_db(self.conn)
 

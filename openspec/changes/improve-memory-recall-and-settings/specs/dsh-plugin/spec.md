@@ -46,3 +46,12 @@ AIMem MUST protect both fact and relationship summaries before sending any autho
 #### Scenario: AC-M1 Background intake and retry
 - **WHEN** authorized DSH history includes the eight synthetic privacy categories and extraction runs through the selected, pinned or direct model
 - **THEN** every request MUST omit the original identifiers, distinguish different phone values and preserve relevant business text in the protected quote view. A masking failure MUST send zero requests and cannot be recorded as successful extraction.
+
+### Requirement: Retained context and deletion
+The plugin MUST isolate retained assistant proposals from user decisions and enforce visibility on all retrieval paths.
+#### Scenario: AC-M2 Purged evidence
+- **WHEN** eligible chat evidence is purged and an older snapshot is restored or the same source is replayed
+- **THEN** the pruned user message and attached response MUST stay absent from history recall, without deleting unrelated ledger conclusions.
+#### Scenario: AC-M3 Scoped ordering
+- **WHEN** retrieved results involve homonymous projects and the full project path or an explicit date is available
+- **THEN** matching evidence SHALL take priority among eligible candidates, with stable ordering for missing or ambiguous signals and no extra access.

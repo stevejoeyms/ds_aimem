@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+import zlib
 from itertools import islice
 
 from .email.ingest import OUTLOOK_SOURCE
@@ -50,6 +51,16 @@ def no_outlook_memory_sql(alias="m"):
             f"WHERE xp.memory_id={alias}.memory_id AND NOT ({no_outlook_sql('xe.source_type')}))")
 
 
+def revocation_filter():
+    # A revocation of an Outlook excerpt is conservatively applied to its whole
+    # message: otherwise a legacy/v1/adjacent excerpt could disclose it again.
+    return (" AND NOT EXISTS (SELECT 1 FROM evidence z "
+            "JOIN memory_evidence rz USING(evidence_id) JOIN memory rm USING(memory_id) "
+            "WHERE z.source_type=e.source_type AND z.source_id=e.source_id "
+            "AND (e.source_type='email_outlook' OR z.evidence_id=e.evidence_id) "
+            "AND rm.status IN ('retracted','rejected'))")
+
+
 def _visibility(conn, source_type, source_id):
     """Filters are shared by literal, FTS, and semantic candidate lookup."""
     sql = " AND e.kind <> 'email_index' AND length(trim(e.excerpt)) > 0"
@@ -67,13 +78,7 @@ def _visibility(conn, source_type, source_id):
     if source_id:
         sql += " AND e.source_id=?"
         params.append(source_id)
-    # A revocation of an Outlook excerpt is conservatively applied to its whole
-    # message: otherwise a legacy/v1/adjacent excerpt could disclose it again.
-    sql += (" AND NOT EXISTS (SELECT 1 FROM evidence z "
-            "JOIN memory_evidence rz USING(evidence_id) JOIN memory rm USING(memory_id) "
-            "WHERE z.source_type=e.source_type AND z.source_id=e.source_id "
-            "AND (e.source_type='email_outlook' OR z.evidence_id=e.evidence_id) "
-            "AND rm.status IN ('retracted','rejected'))")
+    sql += revocation_filter()
     return sql, params
 
 
@@ -130,6 +135,13 @@ def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
             raise
         conn.create_function("aimem_literal", 2, _literal, deterministic=True)
         conn.create_function("aimem_all_terms", 2, _all_terms, deterministic=True)
+    try:
+        conn.execute("SELECT aimem_history_literal(NULL,'')").fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such function" not in str(exc):
+            raise
+        conn.create_function("aimem_history_literal", 2, lambda blob, phrase:
+            _literal(zlib.decompress(blob).decode(), phrase) if blob else 0, deterministic=True)
     filters, args = _visibility(conn, source_type, source_id)
     if session_messages_only:
         filters += " AND e.kind='session_message'"
@@ -137,6 +149,9 @@ def search_evidence(conn, query, *, source_type=None, source_id=None, limit=10,
     rows = [dict(r, match="exact", untrusted_source=True) for r in conn.execute(
         "SELECT e.* FROM evidence e WHERE aimem_literal(e.excerpt,?)" + filters + sort + " LIMIT ?",
         [q, *args, fetch_lim])]
+    if source_type != OUTLOOK_SOURCE:
+        from .retained import enrich
+        enrich(conn, rows, q, filters, args, fetch_lim, user_only=session_messages_only)
     seen = {r["evidence_id"] for r in rows}
     if len(rows) < fetch_lim and len(_TERM.findall(q)) > 1:
         # FTS narrows and ranks candidates, but a raw all-term check rejects

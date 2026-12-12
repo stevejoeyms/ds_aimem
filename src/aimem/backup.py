@@ -148,7 +148,7 @@ def restore(cfg, backup_path, *, replay: bool = True) -> dict:
 
     replayed, skipped = 0, 0
     jp = journal_path(cfg.home)
-    if replay and jp.exists():
+    if jp.exists():
         from .db import connect, init_db
         from .ledger import MemoryStore
         events = []
@@ -166,6 +166,14 @@ def restore(cfg, backup_path, *, replay: bool = True) -> dict:
         decisions.init(conn)
         for ev in events:
             if not isinstance(ev, dict):
+                continue
+            if ev.get("type") == "prune_evidence":
+                from . import retained
+                with conn:
+                    retained.apply_prune(conn, ev["records"])
+                replayed += 1
+                continue
+            if not replay:
                 continue
             if ev.get("type") == "decision_retract":
                 # Idempotent and independent of filenames, timestamps and event existence.
@@ -208,6 +216,8 @@ def restore(cfg, backup_path, *, replay: bool = True) -> dict:
     from . import graph as _graph
     conn = connect(db)
     init_db(conn)
+    from . import preferences
+    preferences.write(cfg, conn)
     stats = _graph.rebuild(conn, business_relations=cfg.graph_business_relations)
     conn.close()
     return {"restored_from": str(src), "pre_restore_backup": pre,
