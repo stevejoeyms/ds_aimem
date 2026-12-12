@@ -107,4 +107,12 @@
 - 保留默认 0.9 规则。配置文件增加 `"quality":{"enabled":true}` 可选择 q1。只对模型候选按置信度、谓词、证据、重复和来源评分，默认 0.68 起晋级、0.50 以下否决、中间待审 30 天，到期在启用 q1 的同步中撤回。待审不会作为 active 结论召回。review_decision 保存最近裁决。可调用 `promote_policy.decide(conn, cfg, dry_run=True)` 预览。
 - 仅显式授权并调用 include_outlook 时回填。通过本机 select 绑定身份和历史起点，默认每文件夹 40 窗，每窗最多 33 天，每轮在窗口间检查 240 秒和 3 次错误预算。截断会缩窗，单封失败保留窗口待重试，持续失败需排查。无身份绑定的旧 history_from 配置保留旧路径。高级配置 email.history 支持 recent_days（days）、absolute 或 all（from）、interval（from 和 to，左闭右开），时间须有时区且分钟对齐。email.folder_plans 可按授权路径覆盖。重新选择或撤销授权会清除自定义历史范围。
 - 面板保留最近一次邮件回执。stale_runtime 为真时请重启插件或 DSH。仅更换 Python 文件不会触发自动重启。
-- Windows 构建仍需 build-assets 的 site-packages、local-embed/bin、local-embed/models、licenses 和 requirements-win-amd64-py312.lock。使用 MCP 1.28 至 1.x，执行 `python dsh-plugin/build_release.py`。解包后将 AIMEM_PACKAGED_ROOT 指到 package，AIMEM_TEST_PYTHON 指到 Harness Python 3.12，再从 dsh-plugin 执行 `node --test` 覆盖真实 admin 子进程。
+- 仓库已带 build-assets/local-embed/models 下的 BGE 权重及 licenses/LICENSE-BGE.txt。Windows 构建仍需补齐 build-assets 的 site-packages、local-embed/bin、其他 licenses 文件（含 PROVENANCE.md）和 requirements-win-amd64-py312.lock。使用 MCP 1.28 至 1.x，执行 `python dsh-plugin/build_release.py`。解包后将 AIMEM_PACKAGED_ROOT 指到 package，AIMEM_TEST_PYTHON 指到 Harness Python 3.12，再从 dsh-plugin 执行 `node --test` 覆盖真实 admin 子进程。
+
+
+### 本地 embedding 模型来源
+
+权重取自 DSH Portable 1.0.6 中的 AIMEM 0.1.26，与该包 PROVENANCE.md 的 SHA-256 一致。
+[BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) · [CompendiumLabs GGUF 转换版本](https://huggingface.co/CompendiumLabs/bge-small-zh-v1.5-gguf/tree/5bf683e6a1bd454bbb60ba051088c50731d63fcb) · [MIT 许可](build-assets/licenses/LICENSE-BGE.txt)
+
+`bge-small-zh-v1.5-q8_0.gguf`（26,472,640 字节）SHA-256 为 `5a88d266870fbd27c6f329df60de80e2d4cf3bbd5e6f080bd5c1b2e5abb12039`。
