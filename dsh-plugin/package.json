@@ -1,10 +1,10 @@
 {
   "name": "@local/aimem-memory",
-  "version": "0.1.30",
+  "version": "0.1.31",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "在左侧「本地记忆」完成设置；聊天中直接说「记住…」或输入 @aimem 查询。",
+  "description": "在「本地记忆」设置范围。用 @aimem 找回上次的决定、原因和原话。",
   "engines": {
     "dsh": ">=0.2.2-rc.5 || >=0.3.0-rc.1"
   },

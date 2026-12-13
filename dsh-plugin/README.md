@@ -1,4 +1,4 @@
-# aimem · DeepSeek Harness 本地个人记忆 0.1.29
+# aimem · DeepSeek Harness 本地个人记忆 0.1.31
 
 以下为 Windows 候选包的安装说明，实机验收见仓库 E2E.md。
 
@@ -11,7 +11,7 @@
 安装后在左侧栏点「本地记忆」，主区打开面板：
 
 - **状态区**：结论记忆、候选、证据、向量覆盖、邮件授权、上次同步、待裁决冲突。只读，不触发同步。
-- **LLM 消化区**：模型下拉，选项来自 DSH 的模型目录（`ctx.llm.listProviders()` + `listModels()`），首项是「跟随 DSH 当前模型」；另有启用开关和 各助手的会话外发授权。保存后只写本机 `config.json` 的消化偏好和可选的 `provider/model` pin；这里没有 Base URL 或密钥输入。
+- **LLM 消化区**：模型下拉，选项来自 DSH 的模型目录（`ctx.llm.listProviders()` + `listModels()`），首项是「跟随 DSH 当前模型」；启用开关和模型选择不会更改外发授权。保存后只写本机 `config.json` 的消化偏好和可选的 `provider/model` pin；这里没有 Base URL 或密钥输入。
 - **设置记忆**。打开预填的新对话，按 Enter 后开始。先选 DSH 或其他检测到的助手，再分别决定本次是否总结历史、今后是否自动总结新增对话。确认后才保存。只用本地规则和检索也可以。
 - **立即同步**。平时空闲时会自动同步，需要马上查找时可以手动触发。两种方式共用新增策略，默认都不读邮件。
 - **可选邮件**。选 Outlook 后再选已授权文件夹和时间范围，近 90 天、近 365 天、自定义或从确认的最早时间起回填。可去掉默认排除项，或指定发件人全名、邮箱地址和主题关键词。默认按主题和发件人识别验证码、营销、系统提醒、Jira / Confluence 流程与订阅、审批提醒和自动报表。自动分类可能误判，人工回复和评论优先保留，明确指定的排除规则优先级最高。范围修改不删除已入库邮件。显式点名读取单封邮件仍受本机授权约束。
@@ -22,12 +22,12 @@
 
 ## 导入与使用
 
-1. **全新安装**：Harness → 插件 → 添加插件 → 安装第三方插件，填写 `aimem-memory-0.1.29-win-x64.tgz` 的绝对路径，不用解压。
+1. **全新安装**：Harness → 插件 → 添加插件 → 安装第三方插件，填写 `aimem-memory-0.1.31-win-x64.tgz` 的绝对路径，不用解压。
 2. **覆盖升级（避免 Windows 文件占用 `EPERM`）**：完全退出 DSH Desktop 后执行（或先在 UI 卸载旧版、重启 Desktop 后再装新包）：
 
    ```powershell
    dsh plugin --profile desktop remove @local/aimem-memory
-   dsh plugin --profile desktop add '<绝对路径>\aimem-memory-0.1.29-win-x64.tgz'
+   dsh plugin --profile desktop add '<绝对路径>\aimem-memory-0.1.31-win-x64.tgz'
    ```
 
 3. 打开左侧「本地记忆」面板；先看状态，再决定「设置记忆」或「立即同步」。
@@ -60,7 +60,7 @@
 
 模型来自 DSH 的模型目录，不由 aimem 维护凭据：面板里可以选「跟随 DSH 当前模型」（默认，DSH 换模型下一次消化就生效），也可以固定目录里的任意 `provider/model`。调用由宿主 `ctx.llm` 执行；aimem 只保存路由名，不保存 Base URL 或 API Key。每次抽到的结论按实际 `provider/model` 记账，换模型就是新一批，旧批次并存。不想把会话发给模型，就把 `llm.enabled` 设为 false（默认关闭；插件尊重你的配置，不会自己打开）。注意：启用模型、授权来源并选择自动总结后，**被动同步也会执行 `llm_extract` / `kg_extract`，会产生模型调用费用**。抽取失败自动退回规则关系，不影响同步。
 
-云端抽取默认不发送任何来源。面板勾选 DSH 会话外发只变更 DSH 这一项，保留其他授权来源；允许项的粒度是采集源，请勿把混有不应外发内容的采集源加入。Outlook 与通用 xlsx 不允许走这条抽取路径。模型抽出的事实先以 `candidate` 写入，其中由模型自报置信度 `>= 0.9` 且原文引句校验通过的事实会在**每次 `sync` 收尾自动晋级为 `active`**（进入 `recall` 的 `memory` 段，但**不会**注入偏好快照），低置信候选保留为 `candidate`。这里不要求人工审核，也没有面板开关；`config.json` 里的 `auto_promote_threshold` 只影响规则候选，默认 0。旧偏好快照会在新版本中失效，下一次同步重建。
+云端抽取默认不发送任何来源。请在独立对话明确指定允许外发的来源，例如「启用记忆总结，仅允许发送 DSH 会话，保留当前模型」；允许项的粒度是采集源，请勿把混有不应外发内容的采集源加入。Outlook 与通用 xlsx 不允许走这条抽取路径。模型抽出的事实先以 `candidate` 写入，其中由模型自报置信度 `>= 0.9` 且原文引句校验通过的事实会在**每次 `sync` 收尾自动晋级为 `active`**（进入 `recall` 的 `memory` 段，但**不会**注入偏好快照），低置信候选保留为 `candidate`。这里不要求人工审核，也没有面板开关；`config.json` 里的 `auto_promote_threshold` 只影响规则候选，默认 0。旧偏好快照会在新版本中失效，下一次同步重建。
 
 图谱支持只读 `memory_graph(evidence_only=True)` 在聊天中按需查询，也可用于本地关系排查、核对原句和导出：例如 `aimem graph --node "报价系统" --rel "依赖" --depth 2 --evidence-only`。普通聊天的 `recall` 同时融合 1–2 跳图谱邻域与证据/台账检索。
 
