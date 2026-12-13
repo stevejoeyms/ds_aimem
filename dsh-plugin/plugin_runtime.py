@@ -88,7 +88,7 @@ def setup_sources(sources: list[str], outlook_sync: bool | None = None, outlook_
         return {"status": "invalid_arguments", "reason": "conflicting Outlook access settings"}
     access = outlook_access if outlook_access is not None else outlook_sync
     home = Config().home
-    with writer_lock(home):
+    with sync_lock(Config.load().db_path), writer_lock(home):
         # Never serialize plugin's local-only runtime overrides to an existing config.
         cfg = Config.load()
         source_defaults = Config(home=home).sources
@@ -108,6 +108,77 @@ def setup_sources(sources: list[str], outlook_sync: bool | None = None, outlook_
                 "note": "This does not enable Outlook sync, delete existing data or schedule sync."}
 
 
+def _source_options(cfg):
+    defaults = Config().sources
+    defaults["dsh"] = str(Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh") / "sessions")
+    return {**defaults, **cfg.sources}
+
+
+def _detected(cfg):
+    return sorted(k for k, v in _source_options(cfg).items()
+                  if k in ADMIN_SOURCES and Path(v).is_dir())
+
+
+def memory_options(include_outlook=False):
+    cfg, _ = load_local()
+    result = {"selected": sorted(cfg.sources),
+              "detected": _detected(cfg),
+              "revision": cfg.llm.get("summary_since", "initial"),
+              "llm": _digest_prefs(cfg), "outlook_selected": "memory_scope" in cfg.email}
+    if include_outlook:
+        from aimem.email.onboarding import CATEGORIES
+        result.update(granted_folders=list(_local_outlook_grant(cfg.email)) if _outlook_access(cfg.email) else [],
+                      mail=cfg.email.get("memory_scope"), default_exclusions=list(CATEGORIES))
+    return result
+
+
+def setup_memory(sources, history_ai, incremental_ai, revision, mail=None):
+    from aimem.summary_scope import capture
+    from aimem.email.onboarding import validate
+    from aimem.extraction_policy import allows
+    cfg, _ = load_local()
+    try:
+        with sync_lock(cfg.db_path), writer_lock(cfg.home):
+            current, _ = load_local()
+            if current.db_path != cfg.db_path or revision != current.llm.get("summary_since", "initial"):
+                return {"status": "stale", "reason": "refresh_options"}
+            options = _source_options(current)
+            if not set(sources) <= options.keys() or not all(type(v) is bool for v in (history_ai, incremental_ai)):
+                return {"status": "invalid_arguments"}
+            current.sources = {k: options[k] for k in sources}
+            path = current.home / "config.json"
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            email = dict(data.get("email", Config().email))
+            if mail is not None:
+                try:
+                    validate(mail, _local_outlook_grant(email) if _outlook_access(email) else ())
+                except (ValueError, OverflowError):
+                    return {"status": "not_started", "reason": "invalid_or_unauthorized_mail_scope"}
+                email["memory_scope"] = mail
+            else:
+                email.pop("memory_scope", None)
+            try:
+                boundary, tasks = capture(current, history_ai)
+            except (ValueError, OSError):
+                return {"status": "not_started", "reason": "check_source_availability"}
+            current.llm.update(summary_since=boundary, summary_incremental=incremental_ai)
+            data.update(sources=current.sources, llm=current.llm)
+            if mail is not None or "email" in data:
+                data["email"] = email
+            _write_config_data(path, data)
+            current.email["sync_enabled"] = mail is not None
+            if mail is not None:
+                current.email["memory_scope"] = mail
+            report = _sync_and_record(current, history=tasks)
+            report["settings"] = {"history_ai": history_ai, "incremental_ai": incremental_ai,
+                                  "local_only_sources": sorted(k for k in sources if not allows(current, k))}
+            return report
+    except SyncBusy:
+        return {"status": "busy", "outcome": "not_started", "retry_after_ms": 3000}
+    except Exception as exc:
+        return {"status": "failed", "error_type": type(exc).__name__}
+
+
 def sync_now(*, include_outlook: bool = False) -> dict:
     cfg, _ = load_local()
     try:
@@ -120,14 +191,14 @@ def sync_now(*, include_outlook: bool = False) -> dict:
             requested = include_outlook is True
             latest.email["sync_enabled"] = requested and bool(_outlook_access(latest.email))
             result = _sync_and_record(latest)
-            if requested and not latest.email["sync_enabled"]:
+            if requested and not _outlook_access(latest.email):
                 result["outlook"] = {"status": "disabled", "reason": "outlook_access_not_granted"}
             return result
     except SyncBusy:
         return {"status": "busy", "outcome": "not_started", "retry_after_ms": 3000}
 
 
-def _sync_and_record(cfg):
+def _sync_and_record(cfg, *, history=()):
     from aimem.scheduler import refresh_local_index, sync
     from aimem.util import now_iso
     from sync_receipt import record
@@ -135,12 +206,28 @@ def _sync_and_record(cfg):
     # The caller holds the database lock through receipt commit.
     report = {"status": "failed", "phase": "ingest", "started_at": now_iso()}
     try:
-        s = sync(cfg)
+        mail_error = False
+        if cfg.email.get("sync_enabled") and "memory_scope" in cfg.email:
+            from aimem.email.onboarding import apply
+            try:
+                apply(cfg.email)
+            except (ValueError, OverflowError):
+                cfg.email["sync_enabled"] = False
+                mail_error = True
+        if ("summary_since" in (cfg.llm or {}) and cfg.llm.get("enabled") is True
+                and (history or cfg.llm.get("summary_incremental") is True)):
+            if not _digest_prefs(cfg)["bridge"]["available"]:
+                cfg.llm = {**cfg.llm, "enabled": False}
+                history = ()
+                report["llm"] = {"status": "disabled", "reason": "bridge_unavailable"}
+        s = sync(cfg, history=history) if history else sync(cfg)
+        if mail_error:
+            s["email"] = {"status": "failed", "error_type": "InvalidMailScope"}
         report["sources"] = {name: {k: val for k, val in result.items()
             if k in ("status", "files", "parsed", "skipped", "errors", "inserted", "decisions")}
             for name, result in s["sources"].items()}
         report["outlook"] = {k: val for k, val in s.get("email", {}).items()
-                             if k in ("status", "new", "seen", "skipped_non_mail", "errors", "error_type",
+                             if k in ("status", "new", "seen", "excluded", "skipped_non_mail", "errors", "error_type",
                                       "decisions", "folders", "folders_failed", "folders_pending", "batches_completed",
                                       "recheck_folders_pending", "recheck_batches_completed", "recheck_errors",
                                       "dense_windows", "folders_identity_changed", "folders_binding_invalid",
@@ -175,7 +262,9 @@ def _sync_and_record(cfg):
             report["vector_index_ready"] = v.get("status") == "ok"
         intake_issue = any(x.get("errors") or x.get("status") != "ok" for x in report["sources"].values())
         intake_issue |= report["outlook"].get("status") not in ("ok", "disabled")
-        changed = any(x.get("parsed") for x in report["sources"].values()) or report["outlook"].get("new", 0)
+        model = report.get("llm", {})
+        intake_issue |= bool(model.get("errors") or model.get("kg_errors") or model.get("status") == "failed")
+        changed = model.get("tasks", 0) or any(x.get("parsed") for x in report["sources"].values()) or report["outlook"].get("new", 0)
         # Ingestion may already have committed when the vector runtime fails.
         # Do not advance last_success_at for an incomplete end-to-end run.
         incomplete = (intake_issue or report["dreaming"]["status"] != "ok"
@@ -904,6 +993,7 @@ def _digest_prefs(cfg) -> dict:
     model = pinned_model if pinned else default_model
     return {
         "enabled": llm.get("enabled") is True,
+        "incremental_ai": llm.get("summary_incremental"),
         "allowed_sources": [x for x in (llm.get("allowed_sources") or []) if isinstance(x, str)],
         "model": {"provider": provider, "model": model, "label": _model_label(provider, model),
                   "source": "configured" if pinned else "dsh"},
@@ -916,14 +1006,15 @@ def _digest_prefs(cfg) -> dict:
 
 def admin_status() -> dict:
     """Read-only panel snapshot: ledger, vectors, mail grant, last run, digest preferences."""
-    cfg = Config.load()
+    cfg, _ = load_local()
     home = cfg.home
     db_path = Path(cfg.db_path)
     status: dict = {
-        "ok": True, "version": "0.1.28", "home": str(home), "db": db_path.is_file(),
+        "ok": True, "version": "0.1.29", "home": str(home), "db": db_path.is_file(),
         "memories": {}, "active": 0, "candidates": 0, "evidence": 0,
         "embedded_active": 0, "embedding_model": "", "conflicts": 0,
         "last_success_at": None, "last_attempt_at": None, "last_error": None,
+        "summary_sources": _detected(cfg),
         "sources": sorted(cfg.sources or {}), "sync_days": int((cfg.email or {}).get("sync_days", 3) or 3),
         "outlook": {"enabled": False, "folders": 0, "history_from": None},
         "llm": _digest_prefs(cfg),
@@ -932,10 +1023,14 @@ def admin_status() -> dict:
     try:
         email = cfg.email or {}
         folders = _local_outlook_grant(email)
+        scope = email.get("memory_scope")
+        history = scope.get("history") if isinstance(scope, dict) else email.get("history")
         status["outlook"] = {
+            "history": history if isinstance(history, dict) else None,
             "enabled": _outlook_access(email),
             "folders": len(folders),
             "history_from": email.get("plugin_outlook_history_from") or None,
+            "folder_plans": bool(email.get("folder_plans")) and scope is None,
         }
         status["sources"] = sorted((cfg.sources or {}).keys())
     except Exception:
@@ -1057,7 +1152,7 @@ def admin_set_llm(payload) -> dict:
         return {"ok": False, "error": "invalid_request", "field": "allow_dsh"}
     sources = payload.get("allowed_sources", None)
     if sources is not None:
-        if not isinstance(sources, list) or len(sources) > 8:
+        if not isinstance(sources, list) or len(sources) > len(ADMIN_SOURCES):
             return {"ok": False, "error": "invalid_request", "field": "allowed_sources"}
         if not all(isinstance(item, str) and item in ADMIN_SOURCES for item in sources):
             return {"ok": False, "error": "unsupported_source"}
@@ -1065,9 +1160,12 @@ def admin_set_llm(payload) -> dict:
 
     home = Config().home
     path = home / "config.json"
-    with writer_lock(home):
+    with sync_lock(Config.load().db_path), writer_lock(home):
         data = _read_config_data(path)
         llm = data.get("llm")
+        if llm is None and "sources" not in data:
+            # A brand-new model selection must not race the first interview.
+            llm = {"summary_incremental": False}
         llm = dict(llm) if isinstance(llm, dict) else {}
         # An endpoint or key is never a valid aimem setting.
         for key in LEGACY_LLM_FIELDS:
@@ -1137,11 +1235,35 @@ def create_server(api: LocalApi | None = None):
         "or implicit continuity/project context (e.g., prior project choices, user role, unfamiliar internal names); "
         "abstain on generic chitchat or self-contained coding questions. "
         "Call memory_graph(evidence_only=True) for multi-hop entity relations. "
+        "For 设置本地记忆 use memory_options, then setup_memory once after explicit confirmation of "
+        "sources, history_ai and incremental_ai. Never call configure_llm or change grants during setup. "
+        "For 立即同步 use sync_now without Outlook unless explicitly requested. "
         "Live Outlook mail is read only on explicit request, inside owner-configured folders."
     )
     server = build_server(api, register_email_ingest=True, register_live_email=True,
                           register_email_recall=True, register_memory_tools=False,
                           register_memory_graph=True, instructions=instructions)
+
+    @server.tool(name="memory_options")
+    def tool_options(include_outlook: bool = False) -> dict:
+        """Read choices for 设置记忆 without reading messages. Only request folder names
+        and filters with include_outlook=true after the user selects Outlook."""
+        return memory_options(include_outlook)
+
+    @server.tool(name="setup_memory")
+    def tool_setup(sources: list[str], history_ai: bool, incremental_ai: bool, revision: str,
+                   mail: dict | None = None) -> dict:
+        """Apply confirmed choices and sync once. Never changes model settings or grants.
+        Use revision from memory_options, ask separately about history_ai and incremental_ai.
+        Omit mail to skip Outlook. Only after explicit mail confirmation pass an object with
+        folders (subset of granted_folders), history, exclude (selected default_exclusions),
+        senders (exact names or addresses), keywords (subject substrings). All four lists required.
+        history: {mode:recent_days,days:90 or 365}, {mode:interval,from:...,to:...},
+        {mode:absolute,from:...} or {mode:all,from:...}. Confirm the lower bound for all.
+        Use minute-aligned ISO timestamps with timezone. End is exclusive.
+        Invalid scope stops setup. Offer to retry without mail. Never infer permission from history."""
+        _record_mcp_activity()
+        return setup_memory(sources, history_ai, incremental_ai, revision, mail)
 
     @server.tool(name="configure_sources")
     def tool_configure(sources: list[str], outlook_sync: bool | None = None, outlook_folder: str = "",
@@ -1160,7 +1282,7 @@ def create_server(api: LocalApi | None = None):
     @server.tool(name="configure_llm")
     def tool_configure_llm(enabled: bool, allowed_sources: list[str] | None = None,
                            model: str = "") -> dict:
-        """Turn memory digestion on or off, choose which sources may be sent to the model, and
+        """Outside onboarding only. Turn memory digestion on or off, choose which sources may be sent to the model, and
         optionally pin the digest model. Call only after the user explicitly chose this in the
         current conversation; never turn it on by inference.
         model: "" keeps the current route, "dsh" follows the DSH selection, and

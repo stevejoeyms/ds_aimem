@@ -141,9 +141,17 @@ def _process_session(store, conn, session, source, key, stat, cfg, batch_id,
             " ON CONFLICT(path, tool) DO UPDATE SET uses=excluded.uses",
             (key, session.scope or "global", tool, source, int(n)))
     # LLM 补充提取：只收集任务，sync 尾部线程池并发跑（HTTP 并发 + 写库串行）
-    if llm_ok and session.human_messages and llm_tasks is not None:
-        text = "\n".join(m.text for m in session.human_messages)
-        if text.strip():
+    messages = session.human_messages
+    if "summary_since" in (cfg.llm or {}):
+        from .summary_scope import observe, recent
+        from .extraction_policy import allows
+        messages = [m for m in messages if observe(conn, source, m)
+                    and recent(m, cfg.llm["summary_since"])]
+        llm_ok = llm_ok and allows(cfg, source)
+    if llm_ok and messages and llm_tasks is not None:
+        from .summary_scope import batches
+        limit = int(cfg.llm.get("max_batch_chars") or 6000) if "summary_since" in cfg.llm else float("inf")
+        for text in batches((m.text for m in messages), limit):
             llm_tasks.append((source, key, text, session.project,
                               session.scope or "global", batch_id))
 
@@ -274,6 +282,7 @@ def _sync_email_backfill(cfg, store, backend_factory, folders):
         'new': stats.get('ingested_new', stats['new']),
         'seen': stats.get('ingested_seen', stats['seen']),
         'errors': stats['errors'] + identity_errors,
+        'excluded': stats.get('excluded', 0),
         'ingest_errors': stats.get('ingest_errors', 0),
         'skipped_non_mail': stats['skipped_non_mail'],
         'dense_windows': stats.get('dense', 0),
@@ -437,6 +446,11 @@ def _ingest_mail_hits(cfg, store, backend, folder, hits, result, *, scoped, wind
             except NotMailItem:
                 result["skipped_non_mail"] += 1
                 continue
+            if scoped and "memory_scope" in ecfg:
+                from .email.onboarding import excluded
+                if excluded(full, ecfg["memory_scope"]):
+                    result["excluded"] = result.get("excluded", 0) + 1
+                    continue
             change = _decision_counts()
             def project_mail(eid):
                 event = _decision_from_email(cfg, full, folder, eid)
@@ -563,7 +577,7 @@ def promote_llm_candidates(conn, cfg=None, *, now: str | None = None) -> int:
     return cur.rowcount
 
 
-def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
+def sync(cfg: Config = None, sources=None, full: bool = False, *, history=()) -> dict:
     cfg = cfg or Config.load()
     conn = connect(cfg.db_path)
     init_db(conn)
@@ -576,11 +590,13 @@ def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
 
     llm_ok = False
     llm_tasks: list = []
-    if (cfg.llm or {}).get("enabled"):
+    incremental = (cfg.llm or {}).get("summary_incremental", True) is True
+    if (cfg.llm or {}).get("enabled") and (history or incremental):
         try:
             from . import llm
             llm.resolve(cfg.llm)
-            llm_ok = True
+            llm_tasks.extend((*t, batch_id) for t in history)
+            llm_ok = incremental
         except Exception as e:
             summary["llm"] = {"status": "disabled", "error": str(e)[:200]}
 
@@ -668,7 +684,7 @@ def sync(cfg: Config = None, sources=None, full: bool = False) -> dict:
         summary["sources"][source] = stat
 
     # 并发 LLM 提取（HTTP 并发，写库串行；失败降级不影响规则管道）
-    if llm_ok and llm_tasks:
+    if llm_tasks:
         try:
             summary["llm"] = _run_llm_pool(cfg, llm_tasks)
         except Exception as e:

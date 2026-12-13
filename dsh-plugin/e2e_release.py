@@ -168,7 +168,8 @@ async def run(package, scratch, *, check_lock=False, check_index_recovery=False)
     async with stdio_client(params) as (receive, send), ClientSession(receive, send) as client:
         await client.initialize()
         assert {t.name for t in (await client.list_tools()).tools} == {
-            "status", "configure_sources", "sync_now", "recall",
+            "status", "configure_sources", "sync_now", "recall", "memory_options", "setup_memory",
+            "remember", "memory_graph", "configure_llm", "list_models", "email_evidence_recall",
             "email_search", "email_read", "email_ingest"}
         mail = await call(client, "email_search", query="releaseevidence593")
         assert mail["status"] == "disabled", mail
@@ -414,11 +415,12 @@ async def run(package, scratch, *, check_lock=False, check_index_recovery=False)
     async with stdio_client(params) as (receive, send), ClientSession(receive, send) as client:
         await client.initialize()
         names = {t.name for t in (await client.list_tools()).tools}
-        assert names == {"status", "configure_sources", "sync_now", "recall",
+        assert names == {"status", "configure_sources", "sync_now", "recall", "memory_options", "setup_memory",
+            "remember", "memory_graph", "configure_llm", "list_models", "email_evidence_recall",
                          "email_search", "email_read", "email_ingest"}, names
         status = (await call(client, "status"))["plugin"]
         assert status["recall_tool"] == "model_decided"
-        assert status["outlook_recall"] is False
+        assert status["outlook_recall"] is True
         assert status["email_tools"] == "on_demand"
         assert status["preferences"]["enabled"] is True
         recalled = await call(client, "recall", query="releaseevidence593")

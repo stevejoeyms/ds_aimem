@@ -368,9 +368,11 @@ class OutlookCOMBackend(EmailBackend):
                 raise ValueError("Outlook mail is outside the authorized time window")
             body = str(item.Body or "")
             bound = max(1, int(max_chars))
-            directory_sender = ""
+            directory_sender = smtp_sender = ""
             try:
-                if item.SenderEmailType == "EX":
+                if item.SenderEmailType == "SMTP":
+                    smtp_sender = str(item.SenderEmailAddress or "")
+                elif item.SenderEmailType == "EX":
                     exchange_user = item.Sender.GetExchangeUser()
                     if exchange_user is not None:
                         directory_sender = str(exchange_user.PrimarySmtpAddress or "")
@@ -382,7 +384,7 @@ class OutlookCOMBackend(EmailBackend):
                 to=str(item.To or ""),
                 received=received.isoformat() if received is not None else str(item.ReceivedTime or ""),
                 body=body[:bound], folder="",
-                directory_sender=directory_sender, body_truncated=len(body) > bound)
+                directory_sender=directory_sender, smtp_sender=smtp_sender, body_truncated=len(body) > bound)
         return self._runner.submit(
             lambda: self._retry(work)).result(timeout=180)
 

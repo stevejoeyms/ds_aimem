@@ -861,7 +861,7 @@ class AdminConfigTest(unittest.TestCase):
                 })
                 self.assertTrue(saved["ok"])
                 self.assertEqual(sorted(saved["llm"]),
-                                 ["allowed_sources", "bridge", "default", "enabled", "model"])
+                                 ["allowed_sources", "bridge", "default", "enabled", "incremental_ai", "model"])
                 self.assertEqual(saved["llm"]["model"]["source"], "dsh")
                 cfg = Config.load()
                 self.assertEqual(cfg.llm["allowed_sources"], ["dsh"])
@@ -870,7 +870,7 @@ class AdminConfigTest(unittest.TestCase):
                 self.assertNotIn("api_key", cfg.llm)
                 raw = json.loads((Path(tmp) / "config.json").read_text(encoding="utf-8"))
                 self.assertEqual(set(raw), {"llm"})
-                self.assertEqual(set(raw["llm"]), {"enabled", "allowed_sources"})
+                self.assertEqual(set(raw["llm"]), {"enabled", "allowed_sources", "summary_incremental"})
                 self.assertNotIn("sources", raw)
                 local, prepared = plugin_runtime.load_local()
                 self.assertFalse(prepared)

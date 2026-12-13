@@ -11,6 +11,9 @@ from .redact import redact
 from .util import content_hash, now_iso, stable_id
 
 DDL = """
+CREATE TABLE IF NOT EXISTS summary_seen(
+  source TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(source,fingerprint)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS history_blob(
   digest TEXT PRIMARY KEY, data BLOB NOT NULL
 );

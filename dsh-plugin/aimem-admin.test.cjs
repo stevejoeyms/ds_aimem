@@ -118,7 +118,7 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
     assert.equal(status.ok, true);
     assert.equal(status.version, require('./package.json').version);
     assert.deepEqual(Object.keys(status.llm).sort(),
-      ['allowed_sources', 'bridge', 'default', 'enabled', 'model']);
+      ['allowed_sources', 'bridge', 'default', 'enabled', 'incremental_ai', 'model']);
     const written = await run('saveLlm', {
       enabled: true, allowed_sources: ['dsh'],
     }, signal);

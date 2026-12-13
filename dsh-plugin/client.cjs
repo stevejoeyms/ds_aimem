@@ -66,6 +66,7 @@ window.__ModuleLoader__.load({
       if (run.windows_total != null) parts.push('窗口 ' + run.windows_done + '/' + run.windows_total);
       if (run.folders_pending) parts.push('待续文件夹 ' + run.folders_pending);
       if (run.dense_windows) parts.push('密集窗口 ' + run.dense_windows);
+      if (run.excluded) parts.push('已排除 ' + run.excluded);
       if (run.errors) parts.push('错误 ' + run.errors);
       return parts.join('，');
     }
@@ -86,78 +87,32 @@ window.__ModuleLoader__.load({
           h('li', { key: i }, String(failure.kind || '') + ' ' + String(failure.error || '').slice(0, 160)))) : null);
     }
 
-    function summarize(status) {
-      if (!status) return '状态尚未读取。';
-      const mail = status.outlook && status.outlook.enabled
-        ? status.outlook.folders + ' 个已授权文件夹'
-        : '未授权';
-      const run = status.outlook && status.outlook.last_run;
-      const runText = run ? '；最近邮件同步 ' + mailProgress(run) : '';
-      return '结论记忆 ' + status.active + ' 条 / 候选 ' + status.candidates
-        + ' 条；证据 ' + status.evidence + ' 条；向量覆盖 ' + status.embedded_active + '/' + status.active
-        + '（' + pct(status.embedded_active, status.active) + '）；邮件 ' + mail
-        + '；上次成功同步 ' + fmtTime(status.last_success_at)
-        + runText
-        + (status.stale_runtime ? '；注意：插件代码已更新但服务仍在跑旧代码，需要重启' : '')
-        + (status.llm && status.llm.enabled ? '；LLM 已启用' : '；LLM 未启用') + '。';
-    }
-
-    function routeLabel(provider, model) {
-      if (provider && model) return provider + ' / ' + model;
-      return model || provider || '';
-    }
-
-    function modelNote(llm) {
-      const model = (llm && llm.model) || {};
-      const label = routeLabel(model.provider, model.model);
-      if (!label) return '模型：还没读到 DSH 的模型（可在「本地记忆」面板里选）。';
-      if (model.source === 'configured') return '模型：已固定 ' + label + '。';
-      return '模型：跟随 DSH 当前模型（' + label + '）。';
+    function mailRange(status) {
+      const mail = status?.outlook;
+      if (!mail?.enabled) return '未授权';
+      if (mail.folder_plans) return '按文件夹分别设置';
+      const plan = mail.history;
+      if (plan?.mode === 'recent_days') return '近 ' + plan.days + ' 天';
+      if (plan?.mode === 'interval') return plan.from + ' 至 ' + plan.to + '（不含）';
+      if (plan?.from || mail.history_from) return '自 ' + (plan?.from || mail.history_from) + ' 起';
+      return '近 ' + status.sync_days + ' 天';
     }
 
     function buildIncrementalPrompt() {
       return [
-        '请做一次本地记忆的增量消化，直接执行，不用问我。',
-        '',
-        '1. 调用 sync_now(include_outlook=true)；返回 busy 就按 retry_after_ms 等一次再重试，仍然 busy 就停下说明。',
-        '2. 只报告这次真实发生的变化：各来源的新增/跳过/错误数、邮件新增/已见/错误、向量补齐数、图谱变化和耗时。',
-        '   邮件回填按实际回执报告 windows_done/windows_total、caught_up 和 remaining_days。',
-        '   status 里 stale_runtime=true 时提醒我重启插件（代码改了但服务还在跑旧代码）。',
-        '3. 没有变化就直接说「无变化」。',
-        '4. Outlook 未授权时仅跳过邮件，照实报告会话同步结果。',
-        '5. 不要新建或修改定时任务，也不要修改来源、授权或模型配置，不要删除任何记忆或证据。',
+        '请按已保存的设置立即同步一次新增对话。除非我明确点名邮件，否则跳过 Outlook。',
+        '只报告新增、跳过和失败情况，没变化就说无变化。不要改配置、授权或日程。',
       ].join('\n');
     }
 
-    function buildInitializePrompt(status) {
-      const mail = status && status.outlook && status.outlook.enabled
-        ? '已授权（' + status.outlook.folders + ' 个文件夹）'
-        : '未授权';
-      const llm = status && status.llm && status.llm.enabled ? '已启用' : '未启用';
+    function buildInitializePrompt() {
       return [
-        '请帮我完成本地记忆的第一次消化：先看现状，只问我需要决定的事，然后一次跑完。',
-        '',
-        '当前状态：' + summarize(status),
-        '邮件授权：' + mail + '。',
-        'LLM 抽取：' + llm + '；' + modelNote(status && status.llm),
-        '',
-        '第一步，先问我这三件事，一次问完，我按编号回答；能从上面状态确定的就不用重复问：',
-        '1. 这次消化哪些来源：只 DSH 会话，还是再加上 Outlook 邮件？',
-        '2. Outlook 从什么时候开始回填：只扫最近几天，还是给我一个开始日期？',
-        '   回填起点在本机配置的 email.history 里声明（absolute/interval/recent_days/all 四种模式）。',
-        '   默认每文件夹每轮最多 40 个窗口，每窗口最长 33 天。',
-        '   按 remaining_days 判断剩余进度，未完成时可再次运行增量。',
-        '3. 要不要建一个每日增量任务？要的话几点跑；不要就跳过。',
-        '',
-        '第二步，收到回答后按顺序做，并逐项回报：',
-        '1. 用 configure_sources 设好来源；Outlook 只能使用本机已授权的文件夹，你不能自己新增。',
-        '2. 需要模型时调用 configure_llm(enabled=true, allowed_sources=["dsh"])；模型可以在「本地记忆」面板里选，也可以先用 list_models 看 DSH 提供哪些，再用 configure_llm(model="provider/model") 固定。不要传 base URL 或密钥。',
-        '3. 调用 sync_now(include_outlook=...)：需要邮件就传 true，返回 busy 按 retry_after_ms 等一次再试。',
-        '4. 需要定时任务就用 schedule_create，提示词用下面这段「增量消化」原文。',
-        '5. 最后给我确认清单：来源、回填起点、台账/证据/向量数量、邮件新增、失败项；数字只写工具真实返回的，拿不到就说拿不到。',
-        '',
-        '增量消化指令：',
-        buildIncrementalPrompt(),
+        '请帮我设置本地记忆。先读取现有选择，一次只问一个问题，最后列出范围和实际可用的能力，等我确认后再保存并同步。取消就不改。',
+        '1. 希望记住哪些内容？可多选。首次默认 DSH，也列出检测到的其他 AI 助手和可选的 Outlook。',
+        '仅当我选邮件，再问本机已授权文件夹、时间（近 90 天、近 365 天、全部或自定义）以及还要排除什么。默认排除验证码、营销、系统提醒、Jira / Confluence 流程和订阅通知、审批提醒及自动报表。可调整，或按发件人和主题关键词排除，尽量保留人工讨论和决策。',
+        '2. 本次是否用 AI 总结历史对话？说明可能的用量，不用也能在本地检索。',
+        '3. 今后新增对话是否自动用 AI 总结？单独确认，不沿用上一个答案。',
+        '只读模型状态。未就绪或未授权时说明仅本地处理，提示我自行去面板设置。不要更改模型、开关、外发授权或日程。邮件不参与 AI 总结。按实际回执说明结果和剩余进度。',
       ].join('\n');
     }
 
@@ -267,7 +222,9 @@ window.__ModuleLoader__.load({
         try {
           await props.onSave({
             enabled: form.enabled,
-            ...(form.allowDsh === initial.allowDsh ? {} : { allow_dsh: form.allowDsh }),
+            ...(form.others !== initial.others
+              ? { allowed_sources: [...(form.allowDsh ? ['dsh'] : []), ...form.others] }
+              : form.allowDsh === initial.allowDsh ? {} : { allow_dsh: form.allowDsh }),
             model: splitRoute(form.modelKey),
           });
           setMessage('已保存。');
@@ -335,8 +292,13 @@ window.__ModuleLoader__.load({
             onChange: event => set('allowDsh', event.target.checked),
           }),
           '允许将 DSH 会话发送给消化模型'),
-        initial.others.length ? h('div', { style: S.hint },
-          '其他已授权来源（保持不变） ' + initial.others.join('、')) : form.allowDsh ? null : h('div', {
+        initial.available.map(name => h('label', { key: name, style: S.check },
+          h('input', {
+            type: 'checkbox', checked: form.others.includes(name),
+            onChange: event => set('others', event.target.checked
+              ? [...form.others, name] : form.others.filter(item => item !== name)),
+          }), '允许将 ' + name + ' 会话发送给消化模型')),
+        form.others.length || form.allowDsh ? null : h('div', {
           style: { ...S.hint, marginTop: -6, marginBottom: 10 },
         }, '尚未授权外发，不会调用模型。'),
 
@@ -428,13 +390,15 @@ window.__ModuleLoader__.load({
       const fallback = llm.default || {};
       const initial = useMemo(() => ({
         enabled: Boolean(llm.enabled),
+        available: [...new Set([...(status?.summary_sources || []), ...(llm.allowed_sources || [])])]
+          .filter(name => name !== 'dsh'),
         others: (llm.allowed_sources || []).filter(name => name !== 'dsh'),
         allowDsh: Array.isArray(llm.allowed_sources) && llm.allowed_sources.indexOf('dsh') >= 0,
         modelKey: model.source === 'configured' && model.provider && model.model
           ? routeKey(model.provider, model.model) : FOLLOW,
         modelLabel: model.label || '',
         defaultLabel: fallback.label || '',
-      }), [llm.enabled, JSON.stringify(llm.allowed_sources),
+      }), [llm.enabled, JSON.stringify(llm.allowed_sources), JSON.stringify(status?.summary_sources),
         model.provider, model.model, model.label, model.source, fallback.label]);
 
       if (loading && !status) {
@@ -487,10 +451,29 @@ window.__ModuleLoader__.load({
             h('p', { style: S.note },
               '上次成功同步：' + (status ? fmtTime(status.last_success_at) : '—')
               + (status && status.last_error ? '；最近错误：' + status.last_error : '')
-              + '。回填起点：' + (status && status.outlook && status.outlook.history_from
-                ? status.outlook.history_from : '未设置（只扫最近 ' + (status ? status.sync_days : 3) + ' 天）') + '。'),
+              + '。邮件范围：' + mailRange(status) + '。'),
             status && status.outlook && status.outlook.last_run
               ? h(MailRunSummary, { run: status.outlook.last_run }) : null),
+
+          h('section', { style: S.section },
+            h('div', { style: S.sectionHead },
+              h('h2', { style: S.h2 }, '记忆范围与同步'),
+              h('span', { style: S.hint }, '点击后打开新对话，指令已填进输入框，确认后按 Enter 发送')),
+            h('div', { style: S.big },
+              h('button', {
+                style: { ...S.primary, opacity: digestBusy ? .6 : 1 },
+                disabled: Boolean(digestBusy),
+                onClick: () => start('initialize'),
+              }, digestBusy === 'initialize' ? '正在打开…' : '设置记忆'),
+              h('button', {
+                style: { ...S.ghost, opacity: digestBusy ? .6 : 1 },
+                disabled: Boolean(digestBusy),
+                onClick: () => start('incremental'),
+              }, digestBusy === 'incremental' ? '正在打开…' : '立即同步')),
+            h('p', { style: S.note },
+              '空闲时自动同步新增对话。' + (llm.incremental_ai == null ? '' :
+                llm.incremental_ai ? '已选择自动总结，需启用模型并授权对应来源。' : '新增对话仅在本地处理。')),
+          ),
 
           h('section', { style: S.section },
             h('div', { style: S.sectionHead },
@@ -501,26 +484,6 @@ window.__ModuleLoader__.load({
               onRefreshModels: () => loadCatalog(true),
               onSave: saveLlm,
             }) : null),
-
-          h('section', { style: S.section },
-            h('div', { style: S.sectionHead },
-              h('h2', { style: S.h2 }, '消化'),
-              h('span', { style: S.hint }, '点击后打开新对话，指令已填进输入框，确认后按 Enter 发送')),
-            h('div', { style: S.big },
-              h('button', {
-                style: { ...S.primary, opacity: digestBusy ? .6 : 1 },
-                disabled: Boolean(digestBusy),
-                onClick: () => start('initialize'),
-              }, digestBusy === 'initialize' ? '正在打开…' : '初始化消化'),
-              h('button', {
-                style: { ...S.ghost, opacity: digestBusy ? .6 : 1 },
-                disabled: Boolean(digestBusy),
-                onClick: () => start('incremental'),
-              }, digestBusy === 'incremental' ? '正在打开…' : '增量消化')),
-            h('p', { style: S.note },
-              '首次使用选初始化。增量只同步已授权来源，未授权邮箱时跳过邮件。'),
-            h('p', { style: S.note },
-              '两个按钮都只是把指令填进新对话的输入框，不会替你发送；发送前可以改。')),
 
           h('div', { style: S.divider }),
           h('p', { style: S.note },
@@ -579,13 +542,13 @@ window.__ModuleLoader__.load({
           },
           startDigest: async (kind, status) => {
             const prompt = kind === 'initialize'
-              ? buildInitializePrompt(status)
+              ? buildInitializePrompt()
               : buildIncrementalPrompt();
             ctx.uiWorkspace.startSession(undefined, { prompt, whenDraftExists: 'replace' });
             return {
               message: kind === 'initialize'
-                ? '已请求打开新对话并填入「初始化消化」指令；确认后按 Enter 发送。若没有跳转，请先确认当前工作区可用。'
-                : '已请求打开新对话并填入「增量消化」指令；确认后按 Enter 发送。若没有跳转，请先确认当前工作区可用。',
+                ? '已请求打开新对话并填入「设置记忆」指令；确认后按 Enter 发送。若没有跳转，请先确认当前工作区可用。'
+                : '已请求打开新对话并填入「立即同步」指令；确认后按 Enter 发送。若没有跳转，请先确认当前工作区可用。',
             };
           },
         };

@@ -31,7 +31,9 @@ function validSave(payload) {
   if ('allow_dsh' in payload && (typeof payload.allow_dsh !== 'boolean' || 'allowed_sources' in payload)) return false
   if (payload.allowed_sources !== undefined) {
     const list = payload.allowed_sources
-    if (!Array.isArray(list) || list.length > 8 || list.some(x => x !== 'dsh')) return false
+    if (!Array.isArray(list) || list.length > 9 || list.some(x => ![
+      'dsh', 'claude_code', 'codex', 'kiro', 'qoder', 'qoder_cn', 'vscode_copilot', 'metabuddy', 'copilot_cli'
+    ].includes(x))) return false
   }
   return true
 }

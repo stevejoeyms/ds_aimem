@@ -187,14 +187,14 @@ test('digest entries open a new session with the prompt and never submit', async
   assert.equal(starts[0][1].whenDraftExists, 'replace');
   const init = starts[0][1].prompt;
   const incr = starts[1][1].prompt;
-  assert.match(init, /第一次消化/);
-  assert.match(init, /sync_now/);
-  assert.match(init, /每文件夹每轮最多 40 个窗口/);
-  assert.match(init, /remaining_days/);
-  assert.match(incr, /增量消化/);
-  assert.match(incr, /sync_now\(include_outlook=true\)/);
-  assert.match(incr, /windows_done\/windows_total/);
-  assert.match(incr, /stale_runtime=true/);
+  assert.match(init, /本次是否用 AI 总结历史对话/);
+  assert.match(init, /今后新增对话是否自动用 AI 总结/);
+  assert.match(init, /仅当我选邮件/);
+  assert.match(init, /Jira .*Confluence/);
+  assert.match(init, /等我确认/);
+  assert.match(incr, /立即同步/);
+  assert.match(incr, /跳过 Outlook/);
+  assert.doesNotMatch(init + incr, /configure_llm|sync_now|schedule_create|include_outlook/);
   for (const prompt of [init, incr]) {
     assert.doesNotMatch(prompt, /CAC/, 'no customer name');
     assert.doesNotMatch(prompt, /20\d\d-\d\d-\d\d/, 'no hard-coded date');
@@ -231,8 +231,8 @@ test('panel lists the DSH catalog and saves follow or a pinned model', async () 
   assert.match(text, /本地记忆/);
   assert.match(text, /结论记忆/);
   assert.match(text, /571/);
-  assert.match(text, /初始化消化/);
-  assert.match(text, /增量消化/);
+  assert.match(text, /设置记忆/);
+  assert.match(text, /立即同步/);
   assert.match(text, /跟随 DSH 当前模型（deepseek-account \/ deepseek-flash）/);
   assert.doesNotMatch(text, /自动晋级阈值/, 'the promotion threshold is no longer a panel field');
   assert.match(text, /≥0\.9/, 'the fixed promotion rule is explained instead');
@@ -252,11 +252,11 @@ test('panel lists the DSH catalog and saves follow or a pinned model', async () 
     'refresh asks the harness for a fresh catalog');
 
   const buttons = tree.root.findAllByType('button');
-  const init = buttons.find(button => JSON.stringify(button.props.children).includes('初始化消化'));
+  const init = buttons.find(button => JSON.stringify(button.props.children).includes('设置记忆'));
   assert.ok(init, 'initialize button');
   await act(async () => { await init.props.onClick(); });
   assert.equal(starts.length, 1);
-  assert.match(starts[0][1].prompt, /第一次消化/);
+  assert.match(starts[0][1].prompt, /设置本地记忆/);
 
   assert.equal(tree.root.findAllByType('input').filter(input => input.props.list).length, 0,
     'no provider or model datalist inputs remain');

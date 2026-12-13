@@ -43,6 +43,7 @@ class EmailFull:
     folder: str = ""
     directory_sender: str = ""
     body_truncated: bool = True
+    smtp_sender: str = ""  # filtering only, never identity proof
 
 
 OUTLOOK_HINT = (

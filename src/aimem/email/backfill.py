@@ -258,6 +258,7 @@ def run_batch(conn, outcome, backend, identities, *, scan, ingest, now,
             # ingest 内部逐封提交：即使后面判定窗口失败，这些邮件也已经落库。
             # 所以 new/seen 必须立刻累加，否则统计会漏报已经生效的入库
             # （真机上出现过 idx +1 而 new=0 的矛盾）。
+            stats['excluded'] = stats.get('excluded', 0) + counters.get('excluded', 0)
             stats['skipped_non_mail'] += counters.get('skipped_non_mail', 0)
             ingested['new'] += counters['new']
             ingested['seen'] += counters['seen']
