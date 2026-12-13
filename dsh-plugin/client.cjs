@@ -94,8 +94,40 @@ window.__ModuleLoader__.load({
       const plan = mail.history;
       if (plan?.mode === 'recent_days') return '近 ' + plan.days + ' 天';
       if (plan?.mode === 'interval') return plan.from + ' 至 ' + plan.to + '（不含）';
+      if (plan?.mode === 'all') return plan?.from ? '全部历史（自 ' + plan.from + ' 起）' : '全部历史';
       if (plan?.from || mail.history_from) return '自 ' + (plan?.from || mail.history_from) + ' 起';
       return '近 ' + status.sync_days + ' 天';
+    }
+
+    function ScopeBox({ status }) {
+      const llm = (status && status.llm) || {};
+      const sources = Array.isArray(status && status.sources)
+        ? (status.sources.length ? status.sources.join('、') : '未选会话来源')
+        : 'DSH 会话（默认）';
+      const mail = status && status.outlook;
+      const mailText = !mail || !mail.enabled
+        ? '未授权'
+        : mailRange(status) + (mail.selected_folders != null
+          ? '（已选 ' + mail.selected_folders + ' 个文件夹）'
+          : mail.folders ? '（已授权 ' + mail.folders + ' 个文件夹）' : '');
+      const outboundList = Array.isArray(llm.allowed_sources) ? llm.allowed_sources : [];
+      const incremental = llm.incremental_ai === true
+        ? '自动 AI 总结'
+        : llm.incremental_ai === false
+          ? '仅本地处理'
+          : (llm.enabled && outboundList.length ? '跟随模型与外发授权（未单独关闭）' : '未单独设置（按模型与外发授权决定）');
+      const historyBoundary = llm.summary_since && llm.summary_since !== 'initial'
+        ? fmtTime(llm.summary_since) : '尚未设置';
+      const outbound = outboundList.length ? outboundList.join('、') : '未授权（不外发）';
+      return h('div', {
+        style: {
+          marginTop: 12, padding: '10px 12px', borderRadius: 8,
+          border: '1px solid ' + LINE, background: CARD, fontSize: 12, color: MUTED, lineHeight: 1.7,
+        },
+      },
+        h('div', { style: { fontWeight: 600, color: TEXT, marginBottom: 4 } }, '当前记忆范围（只读，在「设置记忆」中调整）'),
+        h('div', null, '采集来源：' + sources + ' · 邮件范围：' + mailText),
+        h('div', null, '新增对话：' + incremental + ' · 历史分界：' + historyBoundary + ' · 外发授权：' + outbound));
     }
 
     function buildIncrementalPrompt() {
@@ -222,9 +254,6 @@ window.__ModuleLoader__.load({
         try {
           await props.onSave({
             enabled: form.enabled,
-            ...(form.others !== initial.others
-              ? { allowed_sources: [...(form.allowDsh ? ['dsh'] : []), ...form.others] }
-              : form.allowDsh === initial.allowDsh ? {} : { allow_dsh: form.allowDsh }),
             model: splitRoute(form.modelKey),
           });
           setMessage('已保存。');
@@ -246,6 +275,15 @@ window.__ModuleLoader__.load({
           : '跟随 DSH 或固定一个模型。发送前在本机脱敏，仍可能漏检。';
 
       return h('div', { style: S.form },
+        h('label', { style: { ...S.check, margin: '0 0 6px' } },
+          h('input', {
+            type: 'checkbox', checked: form.enabled,
+            onChange: event => set('enabled', event.target.checked),
+          }),
+          '启用 LLM 消化'),
+        h('div', { style: { ...S.hint, marginBottom: 14 } },
+          '开启后，同步时会自动提炼关键决定与偏好（仅处理已授权来源）。'),
+
         h('div', { style: S.field },
           h('span', { style: S.label }, '消化模型'),
           h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
@@ -276,31 +314,9 @@ window.__ModuleLoader__.load({
             }, catalog.state === 'loading' ? '读取中…' : '刷新列表')),
           h('span', { style: S.hint }, catalogHint)),
 
-        h('label', { style: { ...S.check, margin: '14px 0' } },
-          h('input', {
-            type: 'checkbox', checked: form.enabled,
-            onChange: event => set('enabled', event.target.checked),
-          }),
-          '启用 LLM 消化'),
-
-        h('div', { style: { ...S.hint, marginTop: -8, marginBottom: 10 } },
-          '模型抽出的事实置信度 ≥0.9 会在同步收尾自动生效；更低的留在候选。'),
-
-        h('label', { style: { ...S.check, margin: '0 0 8px' } },
-          h('input', {
-            type: 'checkbox', checked: form.allowDsh,
-            onChange: event => set('allowDsh', event.target.checked),
-          }),
-          '允许将 DSH 会话发送给消化模型'),
-        initial.available.map(name => h('label', { key: name, style: S.check },
-          h('input', {
-            type: 'checkbox', checked: form.others.includes(name),
-            onChange: event => set('others', event.target.checked
-              ? [...form.others, name] : form.others.filter(item => item !== name)),
-          }), '允许将 ' + name + ' 会话发送给消化模型')),
-        form.others.length || form.allowDsh ? null : h('div', {
-          style: { ...S.hint, marginTop: -6, marginBottom: 10 },
-        }, '尚未授权外发，不会调用模型。'),
+        initial.allowedSources.length ? null : h('div', {
+          style: { ...S.hint, marginTop: 10 },
+        }, '当前未授权外发来源，不会调用模型。'),
 
         h('div', { style: { ...S.row, marginTop: 14, marginBottom: 0 } },
           h('button', {
@@ -390,15 +406,12 @@ window.__ModuleLoader__.load({
       const fallback = llm.default || {};
       const initial = useMemo(() => ({
         enabled: Boolean(llm.enabled),
-        available: [...new Set([...(status?.summary_sources || []), ...(llm.allowed_sources || [])])]
-          .filter(name => name !== 'dsh'),
-        others: (llm.allowed_sources || []).filter(name => name !== 'dsh'),
-        allowDsh: Array.isArray(llm.allowed_sources) && llm.allowed_sources.indexOf('dsh') >= 0,
+        allowedSources: Array.isArray(llm.allowed_sources) ? llm.allowed_sources : [],
         modelKey: model.source === 'configured' && model.provider && model.model
           ? routeKey(model.provider, model.model) : FOLLOW,
         modelLabel: model.label || '',
         defaultLabel: fallback.label || '',
-      }), [llm.enabled, JSON.stringify(llm.allowed_sources), JSON.stringify(status?.summary_sources),
+      }), [llm.enabled, JSON.stringify(llm.allowed_sources),
         model.provider, model.model, model.label, model.source, fallback.label]);
 
       if (loading && !status) {
@@ -471,8 +484,8 @@ window.__ModuleLoader__.load({
                 onClick: () => start('incremental'),
               }, digestBusy === 'incremental' ? '正在打开…' : '立即同步')),
             h('p', { style: S.note },
-              '空闲时自动同步新增对话。' + (llm.incremental_ai == null ? '' :
-                llm.incremental_ai ? '已选择自动总结，需启用模型并授权对应来源。' : '新增对话仅在本地处理。')),
+              '空闲时自动同步新增对话。'),
+            status ? h(ScopeBox, { status }) : null,
           ),
 
           h('section', { style: S.section },

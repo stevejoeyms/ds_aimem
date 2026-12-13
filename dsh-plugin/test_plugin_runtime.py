@@ -829,6 +829,26 @@ class AdminConfigTest(unittest.TestCase):
             self.assertFalse(status["db"])
             self.assertEqual(status["active"], 0)
             self.assertFalse((Path(tmp) / "memory.db").exists())
+            self.assertIsNone(status["outlook"]["selected_folders"])
+            self.assertIsNone(status["llm"]["summary_since"])
+
+    def test_status_reports_selected_folders_and_summary_since(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(json.dumps({
+                "llm": {"enabled": True, "summary_since": "2026-12-13T10:00:00+00:00", "summary_incremental": False},
+                "email": {
+                    "outlook_access": True,
+                    "plugin_outlook_folders": ["user@example.com/Inbox", "user@example.com/Sent", "user@example.com/Archive"],
+                    "memory_scope": {"folders": ["user@example.com/Inbox"], "history": {"mode": "recent_days", "days": 90}},
+                },
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AIMEM_HOME": tmp, "DSH_HOME": tmp}):
+                status = plugin_runtime.admin_status()
+            self.assertEqual(status["outlook"]["folders"], 3)
+            self.assertEqual(status["outlook"]["selected_folders"], 1)
+            self.assertEqual(status["llm"]["summary_since"], "2026-12-13T10:00:00+00:00")
+            self.assertFalse(status["llm"]["incremental_ai"])
 
     def test_set_llm_validates_and_persists_only_preferences(self):
         from contextlib import nullcontext
@@ -861,7 +881,7 @@ class AdminConfigTest(unittest.TestCase):
                 })
                 self.assertTrue(saved["ok"])
                 self.assertEqual(sorted(saved["llm"]),
-                                 ["allowed_sources", "bridge", "default", "enabled", "incremental_ai", "model"])
+                                 ["allowed_sources", "bridge", "default", "enabled", "incremental_ai", "model", "summary_since"])
                 self.assertEqual(saved["llm"]["model"]["source"], "dsh")
                 cfg = Config.load()
                 self.assertEqual(cfg.llm["allowed_sources"], ["dsh"])

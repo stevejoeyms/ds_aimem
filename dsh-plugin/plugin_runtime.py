@@ -994,6 +994,7 @@ def _digest_prefs(cfg) -> dict:
     return {
         "enabled": llm.get("enabled") is True,
         "incremental_ai": llm.get("summary_incremental"),
+        "summary_since": llm.get("summary_since"),
         "allowed_sources": [x for x in (llm.get("allowed_sources") or []) if isinstance(x, str)],
         "model": {"provider": provider, "model": model, "label": _model_label(provider, model),
                   "source": "configured" if pinned else "dsh"},
@@ -1010,7 +1011,7 @@ def admin_status() -> dict:
     home = cfg.home
     db_path = Path(cfg.db_path)
     status: dict = {
-        "ok": True, "version": "0.1.29", "home": str(home), "db": db_path.is_file(),
+        "ok": True, "version": "0.1.30", "home": str(home), "db": db_path.is_file(),
         "memories": {}, "active": 0, "candidates": 0, "evidence": 0,
         "embedded_active": 0, "embedding_model": "", "conflicts": 0,
         "last_success_at": None, "last_attempt_at": None, "last_error": None,
@@ -1029,6 +1030,8 @@ def admin_status() -> dict:
             "history": history if isinstance(history, dict) else None,
             "enabled": _outlook_access(email),
             "folders": len(folders),
+            "selected_folders": len(scope.get("folders") or [])
+            if isinstance(scope, dict) and isinstance(scope.get("folders"), list) else None,
             "history_from": email.get("plugin_outlook_history_from") or None,
             "folder_plans": bool(email.get("folder_plans")) and scope is None,
         }

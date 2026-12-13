@@ -235,7 +235,7 @@ test('panel lists the DSH catalog and saves follow or a pinned model', async () 
   assert.match(text, /立即同步/);
   assert.match(text, /跟随 DSH 当前模型（deepseek-account \/ deepseek-flash）/);
   assert.doesNotMatch(text, /自动晋级阈值/, 'the promotion threshold is no longer a panel field');
-  assert.match(text, /≥0\.9/, 'the fixed promotion rule is explained instead');
+  assert.match(text, /开启后，同步时会自动提炼关键决定与偏好/, 'LLM toggle copy is concise');
 
   const select = tree.root.findByType('select');
   assert.equal(select.props.value, 'follow', 'the unset pin follows the DSH selection');
@@ -263,18 +263,16 @@ test('panel lists the DSH catalog and saves follow or a pinned model', async () 
   assert.equal(tree.root.findAllByType('input').filter(input => input.props.type === 'password').length, 0,
     'no secret input exists');
   const checkboxes = tree.root.findAllByType('input').filter(input => input.props.type === 'checkbox');
-  assert.equal(checkboxes.length, 2, 'only enabled and DSH-only remain');
+  assert.equal(checkboxes.length, 1, 'only enabled checkbox remains');
   await act(async () => {
     checkboxes[0].props.onChange({ target: { checked: true } });
-    checkboxes[1].props.onChange({ target: { checked: true } });
   });
   let save = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('保存配置'));
   assert.ok(save, 'save button');
   await act(async () => { await save.props.onClick(); });
-  assert.deepEqual(Object.keys(saves[0]).sort(), ['allow_dsh', 'enabled', 'model']);
+  assert.deepEqual(Object.keys(saves[0]).sort(), ['enabled', 'model']);
   assert.equal(saves[0].model, null, 'following DSH clears any pin');
   assert.equal(saves[0].enabled, true);
-  assert.equal(saves[0].allow_dsh, true);
 
   await act(async () => {
     tree.root.findByType('select').props.onChange({ target: { value: 'zai-coding-cn|glm-5.3' } });
@@ -287,14 +285,15 @@ test('panel lists the DSH catalog and saves follow or a pinned model', async () 
   console.log('client panel: ok');
 });
 
-test('an empty allowlist renders unchecked and omits untouched grants', async () => {
+test('an empty allowlist shows read-only notice, omits grants, and renders no per-source checkboxes', async () => {
   const { plugin } = loadPlugin(React);
   const { ctx, registrations } = fakeContext();
   plugin.apply(ctx);
   const main = registrations.find(entry => entry.options.name === 'main');
   const empty = {
     ...status,
-    llm: { ...status.llm, enabled: true, allowed_sources: [] },
+    summary_sources: ['dsh', 'claude_code', 'codex'],
+    llm: { ...status.llm, enabled: true, allowed_sources: [], incremental_ai: true, summary_since: '2026-12-13T10:00:00+00:00' },
   };
   let saved;
   const api = {
@@ -307,12 +306,16 @@ test('an empty allowlist renders unchecked and omits untouched grants', async ()
   await act(async () => {
     tree = TestRenderer.create(React.createElement(main.component, { api }));
   });
+  const rendered = JSON.stringify(tree.toJSON());
   const checkboxes = tree.root.findAllByType('input').filter(input => input.props.type === 'checkbox');
-  assert.equal(checkboxes.length, 2);
-  assert.equal(checkboxes[1].props.checked, false, 'empty allowlist must render unchecked');
+  assert.equal(checkboxes.length, 1);
+  assert.equal(rendered.includes('会话发送给消化模型'), false);
+  assert.match(rendered, /当前未授权外发来源/);
+  assert.match(rendered, /当前记忆范围/);
+  assert.match(rendered, /自动 AI 总结/);
   const save = tree.root.findAllByType('button').find(button => JSON.stringify(button.props.children).includes('保存配置'));
   await act(async () => { await save.props.onClick(); });
-  assert.equal('allowed_sources' in saved || 'allow_dsh' in saved, false);
+  assert.deepEqual(Object.keys(saved).sort(), ['enabled', 'model']);
 });
 
 test('a host without a model service says so instead of asking for a key', async () => {
@@ -447,4 +450,51 @@ test('model-only save leaves multi-source grants untouched', async () => {
   assert.equal(Object.hasOwn(saved,'allowed_sources'),false);
   assert.equal(Object.hasOwn(saved,'allow_dsh'),false);
   assert.match(JSON.stringify(tree.toJSON()),/codex/);
+});
+
+test('client.js classic script matches client.cjs and package.json DSH 0.3 metadata', () => {
+  const jsPath = path.join(__dirname, 'client.js');
+  const jsCode = fs.readFileSync(jsPath, 'utf8');
+  assert.equal(jsCode, code, 'client.js must be byte-identical to client.cjs');
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8'));
+  assert.equal(pkg.exports['./client'], './client.js');
+  assert.equal(pkg.exports['./client.js'], './client.js');
+  assert.ok(pkg.files.includes('client.js'));
+  assert.equal(pkg.engines.dsh, '>=0.2.2-rc.5 || >=0.3.0-rc.1');
+
+  let registered = null;
+  const sandbox = {
+    window: { __ModuleLoader__: { load(entry) { registered = entry; } } },
+    setTimeout,
+  };
+  vm.runInNewContext(jsCode, sandbox, { filename: jsPath });
+  const plugin = registered.factory(id => {
+    if (id === 'react') return React;
+    throw new Error('unexpected require: ' + id);
+  });
+  const { ctx, sources, registrations } = fakeContext();
+  plugin.apply(ctx);
+  assert.ok(registrations.find(entry => entry.options.name === 'main'));
+  assert.ok(registrations.find(entry => entry.options.name === 'sidebar.panellist'));
+  assert.ok(sources.find(entry => entry.trigger === '@'));
+});
+
+test('ScopeBox distinguishes empty sources, all-history floor, and legacy incremental_ai default', async () => {
+  const { plugin } = loadPlugin(React);
+  const { ctx, registrations } = fakeContext();
+  plugin.apply(ctx);
+  const main = registrations.find(entry => entry.options.name === 'main');
+  const legacy = {
+    ...status,
+    sources: [],
+    outlook: { enabled: true, folders: 2, selected_folders: 1, history: { mode: 'all', from: '2025-01-01' } },
+    llm: { ...status.llm, enabled: true, allowed_sources: ['dsh'], incremental_ai: null },
+  };
+  const api = { status: async () => legacy, models: async () => catalog, saveLlm: async p => p };
+  let tree;
+  await act(async () => { tree = TestRenderer.create(React.createElement(main.component, { api })); });
+  const text = JSON.stringify(tree.toJSON());
+  assert.match(text, /未选会话来源/);
+  assert.match(text, /全部历史（自 2025-01-01 起）/);
+  assert.match(text, /跟随模型与外发授权（未单独关闭）/);
 });

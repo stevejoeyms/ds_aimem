@@ -1,18 +1,23 @@
 {
   "name": "@local/aimem-memory",
-  "version": "0.1.29",
+  "version": "0.1.30",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "记住长期偏好，按话题找回过去的选择、原因和会话出处。后台总结仅处理已授权来源。",
+  "description": "在左侧「本地记忆」完成设置；聊天中直接说「记住…」或输入 @aimem 查询。",
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 || >=0.3.0-rc.1"
+  },
   "exports": {
     ".": "./index.js",
-    "./client": "./client.cjs",
+    "./client": "./client.js",
+    "./client.js": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
+    "client.js",
     "client.cjs",
     "aimem-admin.js",
     "aimem-llm-bridge.js",
