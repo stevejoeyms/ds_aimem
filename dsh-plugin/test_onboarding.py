@@ -103,6 +103,57 @@ class Onboarding(unittest.TestCase):
                          {"revision", "sources", "history_ai", "incremental_ai", "mail"})
         self.assertIn("memory_options", tools)
 
+    def picker(self, **changes):
+        mail = dict(pick_count=1, history={"mode": "recent_days", "days": 90},
+                    exclude=list(CATEGORIES), senders=[], keywords=[])
+        mail.update(changes)
+        return runtime.setup_memory(["dsh"], False, False, "initial", mail)
+
+    def test_picker_no_config_and_passive_skip(self):
+        (self.cfg.home / "config.json").unlink()
+        with patch("aimem.email.outlook_com.OutlookCOMBackend") as com, \
+             patch("ctypes.windll", create=True) as win, \
+             patch.object(scheduler, "_sync_email_backfill", return_value={"status":"ok"}) as scan:
+            win.user32.MessageBoxW.return_value = 6
+            backend = com.return_value
+            backend.pick_mail_folder.side_effect = [("A/B", ("s","b")), ("A/C", ("s","c"))]
+            backend.folder_identity.side_effect = [("s","b"), ("s","c")]
+            result = self.picker(pick_count=2)
+            self.assertEqual(result["outlook"]["status"], "ok", result)
+            self.assertEqual(scan.call_args.args[3], ("A/B", "A/C"))
+            saved = Config.load().email
+            self.assertEqual(saved["plugin_outlook_identities"], {"A/B":["s","b"], "A/C":["s","c"]})
+            self.assertNotIn("pick_count", saved["memory_scope"])
+            self.assertEqual(runtime.sync_now()["outlook"]["status"], "disabled")
+            scan.assert_called_once()
+
+    def test_picker_reject_cancel_unavailable_and_skip(self):
+        config = self.cfg.home / "config.json"
+        before = config.read_bytes()
+        with patch("aimem.email.outlook_com.OutlookCOMBackend") as com, \
+             patch("ctypes.windll", create=True) as win:
+            for args in (dict(folders=["A/B"]), dict(pick_count=True), dict(pick_count=21)):
+                self.assertEqual(self.picker(**args)["status"], "invalid_arguments")
+            com.assert_not_called()
+            backend = com.return_value
+            backend.pick_mail_folder.side_effect = [None, OSError("private"), ("A/B", ("s","x")), ("A/B", ("s","b"))]
+            backend.folder_identity.return_value = ("s","b")
+            win.user32.MessageBoxW.return_value = 7
+            for expected in ("cancelled", "unavailable", "unavailable", "cancelled"):
+                self.assertEqual(self.picker()["reason"], "outlook_picker_" + expected)
+                self.assertEqual(config.read_bytes(), before)
+            win.user32.MessageBoxW.assert_called_once()
+            self.assertEqual(runtime.setup_memory(["dsh"], False, False, "initial")["outlook"]["status"], "disabled")
+
+    def test_picker_concurrent_edit(self):
+        def edit(count):
+            self.cfg.email.update(plugin_outlook_enabled=False)
+            self.cfg.save()
+            return {"A/B":["s","b"]}
+        with patch.object(runtime, "_pick_outlook", edit):
+            self.assertEqual(self.picker()["status"], "stale")
+        self.assertFalse(Config.load().email["plugin_outlook_enabled"])
+
     def test_mail_scope(self):
         scope = dict(folders=["Account/Inbox"], history={"mode": "recent_days", "days": 90},
                      exclude=list(CATEGORIES), senders=["bot@example.invalid"], keywords=["internal"])

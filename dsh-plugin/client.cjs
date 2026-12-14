@@ -141,7 +141,8 @@ window.__ModuleLoader__.load({
       return [
         '请帮我设置本地记忆。先读取现有选择，一次只问一个问题，最后列出范围和实际可用的能力，等我确认后再保存并同步。取消就不改。',
         '1. 希望记住哪些内容？可多选。首次默认 DSH，也列出检测到的其他 AI 助手和可选的 Outlook。',
-        '仅当我选邮件，再问本机已授权文件夹、时间（近 90 天、近 365 天、全部或自定义）以及还要排除什么。默认排除验证码、营销、系统提醒、Jira / Confluence 流程和订阅通知、审批提醒及自动报表。可调整，或按发件人和主题关键词排除，尽量保留人工讨论和决策。',
+        '仅当我选邮件，先问「现在用经典 Outlook 选择文件夹授权，还是先跳过？」已有授权也可沿用。新授权将替换旧范围，问选几个（默认 1 个），最终确认后用 setup_memory 的 mail.pick_count 打开本机选择框，由我选择并确认。取消或打不开时问是否跳过邮件继续，不自动重试。',
+        '选邮件后再问时间（近 90 天、近 365 天、全部或自定义）以及还要排除什么。默认排除验证码、营销、系统提醒、Jira / Confluence 流程和订阅通知、审批提醒及自动报表。可调整，或按发件人和主题关键词排除，尽量保留人工讨论和决策。',
         '2. 本次是否用 AI 总结历史对话？说明可能的用量，不用也能在本地检索。',
         '3. 今后新增对话是否自动用 AI 总结？单独确认，不沿用上一个答案。',
         '只读模型状态。未就绪或未授权时说明仅本地处理，提示我自行去面板设置。不要更改模型、开关、外发授权或日程。邮件不参与 AI 总结。按实际回执说明结果和剩余进度。',
@@ -455,7 +456,7 @@ window.__ModuleLoader__.load({
                 label: '邮件授权', value: status && status.outlook && status.outlook.enabled ? '已授权' : '未授权',
                 hint: status && status.outlook && status.outlook.enabled
                   ? status.outlook.folders + ' 个文件夹'
-                  : '需先在本机授权文件夹',
+                  : '点「设置记忆」选择 Outlook 授权',
               }),
               h(Card, {
                 label: '待裁决冲突', value: status ? status.conflicts : '—',
@@ -484,7 +485,7 @@ window.__ModuleLoader__.load({
                 onClick: () => start('incremental'),
               }, digestBusy === 'incremental' ? '正在打开…' : '立即同步')),
             h('p', { style: S.note },
-              '空闲时自动同步新增对话。'),
+              '空闲时自动同步新增对话。要授权邮件，请在「设置记忆」中选 Outlook。'),
             status ? h(ScopeBox, { status }) : null,
           ),
 

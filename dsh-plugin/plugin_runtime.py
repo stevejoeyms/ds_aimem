@@ -132,11 +132,58 @@ def memory_options(include_outlook=False):
     return result
 
 
+def _pick_outlook(count):
+    import ctypes
+    from aimem.email.outlook_com import OutlookCOMBackend
+
+    backend = OutlookCOMBackend()
+    try:
+        bindings = {}
+        for _ in range(count):
+            choice = backend.pick_mail_folder()
+            if choice is None:
+                return None
+            folder, identity = choice
+            if folder in bindings or backend.folder_identity(folder) != identity:
+                raise ValueError("Duplicate or ambiguous folder")
+            bindings[folder] = list(identity)
+        prompt = ("允许 AIMem 访问以下文件夹并立即按本次设置同步邮件吗？\n"
+                  "这会替换原有邮件授权，允许今后按需查询，不会自动同步邮件。\n\n"
+                  + "\n".join(bindings))
+        # Yes/No, default No, foreground. A failed dialog is never consent.
+        if ctypes.windll.user32.MessageBoxW(None, prompt, "本地记忆 · Outlook 授权", 0x10124) != 6:
+            return None
+        return bindings
+    finally:
+        backend.close()
+
+
 def setup_memory(sources, history_ai, incremental_ai, revision, mail=None):
     from aimem.summary_scope import capture
     from aimem.email.onboarding import validate
     from aimem.extraction_policy import allows
     cfg, _ = load_local()
+    bindings = None
+    if isinstance(mail, dict) and "pick_count" in mail:
+        if revision != cfg.llm.get("summary_since", "initial"):
+            return {"status": "stale", "reason": "refresh_options"}
+        mail = dict(mail)
+        count = mail.pop("pick_count")
+        if type(count) is not int or not 1 <= count <= 20 or "folders" in mail:
+            return {"status": "invalid_arguments"}
+        try:
+            validate(dict(mail, folders=["local/pending"]), ["local/pending"])
+        except (ValueError, OverflowError, TypeError):
+            return {"status": "invalid_arguments"}
+        hint = "请询问是否先跳过邮件，确认后不传 mail 继续设置其他来源。"
+        try:
+            bindings = _pick_outlook(count)
+        except Exception:
+            return {"status": "not_started", "reason": "outlook_picker_unavailable",
+                    "hint": "检查经典 Outlook 是否已登录，并选择不同的邮件文件夹。" + hint}
+        if not bindings:
+            return {"status": "not_started", "reason": "outlook_picker_cancelled", "hint": hint}
+        mail["folders"] = list(bindings)
     try:
         with sync_lock(cfg.db_path), writer_lock(cfg.home):
             current, _ = load_local()
@@ -149,6 +196,14 @@ def setup_memory(sources, history_ai, incremental_ai, revision, mail=None):
             path = current.home / "config.json"
             data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
             email = dict(data.get("email", Config().email))
+            if bindings:
+                if current.email != cfg.email:
+                    return {"status": "stale", "reason": "refresh_options"}
+                for key in ("plugin_outlook_folder", "plugin_outlook_history_from",
+                            "plugin_outlook_recent_days", "history", "folder_plans"):
+                    email.pop(key, None)
+                email.update(plugin_outlook_enabled=True, plugin_outlook_folders=list(bindings),
+                             plugin_outlook_identities=bindings)
             if mail is not None:
                 try:
                     validate(mail, _local_outlook_grant(email) if _outlook_access(email) else ())
@@ -166,6 +221,8 @@ def setup_memory(sources, history_ai, incremental_ai, revision, mail=None):
             if mail is not None or "email" in data:
                 data["email"] = email
             _write_config_data(path, data)
+            if bindings:
+                current.email = {**email, "scoped_folders": tuple(bindings)}
             current.email["sync_enabled"] = mail is not None
             if mail is not None:
                 current.email["memory_scope"] = mail
@@ -287,8 +344,7 @@ def local_embedding(cfg):
     return runtime(ROOT, cfg)
 
 
-OUTLOOK_SETUP_HINT = ("先在本机配置里选定确切的 Outlook 文件夹，再用 "
-                      "configure_sources(outlook_access=true) 打开点名访问；插件不自动订阅文件夹。")
+OUTLOOK_SETUP_HINT = "在「本地记忆 → 设置记忆」选 Outlook，选择本机授权或先跳过邮件。"
 
 
 _PASSIVE_SYNC_LOCK = threading.Lock()
@@ -639,6 +695,15 @@ class LocalApi(Api):
                     "hint": OUTLOOK_SETUP_HINT}
         return None
 
+    def _identity_args(self, folder):
+        from aimem.email.scope import valid_folder_identity
+        if "plugin_outlook_identities" not in self.cfg.email:
+            return {}  # Legacy local configuration
+        identity = self.cfg.email["plugin_outlook_identities"].get(folder)
+        if not valid_folder_identity(identity):
+            raise ValueError("Missing Outlook folder identity")
+        return {"expected_identity": tuple(identity)}
+
     def _read_within_grant(self, entry_id):
         """Resolve one entry inside a granted folder; never falls back to the whole store."""
         from aimem.email.backend import NotMailItem
@@ -646,7 +711,7 @@ class LocalApi(Api):
         for folder in self._outlook_folders():
             try:
                 return self._email_backend().read_in_folder(
-                    entry_id, folder, max_chars=self.cfg.max_body_chars)
+                    entry_id, folder, max_chars=self.cfg.max_body_chars, **self._identity_args(folder))
             except NotMailItem:
                 raise
             except Exception as exc:
@@ -669,7 +734,7 @@ class LocalApi(Api):
                 rows.extend(self._email_backend().search(
                     query, folder=target,
                     days=days or self.cfg.email.get("default_days", 30),
-                    limit=limit))
+                    limit=limit, **self._identity_args(target)))
             except Exception:
                 failed += 1
         rows = rows[:max(1, min(int(limit or 10), 50))]
@@ -1011,7 +1076,7 @@ def admin_status() -> dict:
     home = cfg.home
     db_path = Path(cfg.db_path)
     status: dict = {
-        "ok": True, "version": "0.1.31", "home": str(home), "db": db_path.is_file(),
+        "ok": True, "version": "0.1.32", "home": str(home), "db": db_path.is_file(),
         "memories": {}, "active": 0, "candidates": 0, "evidence": 0,
         "embedded_active": 0, "embedding_model": "", "conflicts": 0,
         "last_success_at": None, "last_attempt_at": None, "last_error": None,
@@ -1239,7 +1304,8 @@ def create_server(api: LocalApi | None = None):
         "abstain on generic chitchat or self-contained coding questions. "
         "Call memory_graph(evidence_only=True) for multi-hop entity relations. "
         "For 设置本地记忆 use memory_options, then setup_memory once after explicit confirmation of "
-        "sources, history_ai and incremental_ai. Never call configure_llm or change grants during setup. "
+        "sources, history_ai and incremental_ai. Never change LLM grants. After Outlook opt-in ask to reuse, pick locally or skip. "
+        "Only use setup_memory with mail.pick_count after explicit approval. Never use shell commands. "
         "For 立即同步 use sync_now without Outlook unless explicitly requested. "
         "Live Outlook mail is read only on explicit request, inside owner-configured folders."
     )
@@ -1256,11 +1322,14 @@ def create_server(api: LocalApi | None = None):
     @server.tool(name="setup_memory")
     def tool_setup(sources: list[str], history_ai: bool, incremental_ai: bool, revision: str,
                    mail: dict | None = None) -> dict:
-        """Apply confirmed choices and sync once. Never changes model settings or grants.
+        """Apply confirmed choices and sync once. Never changes model settings or model grants.
         Use revision from memory_options, ask separately about history_ai and incremental_ai.
         Omit mail to skip Outlook. Only after explicit mail confirmation pass an object with
-        folders (subset of granted_folders), history, exclude (selected default_exclusions),
-        senders (exact names or addresses), keywords (subject substrings). All four lists required.
+        either folders (subset of granted_folders) OR pick_count (integer 1-20 instead of folders
+        to open classic Outlook folder dialogs and locally confirm replacing all folder grants).
+        Ask how many folders to select, offer one by default. On cancellation or failure ask whether
+        to continue without mail. Do not reopen automatically. Also supply history, exclude (selected default_exclusions),
+        senders (exact names or addresses), keywords (subject substrings). All filters required.
         history: {mode:recent_days,days:90 or 365}, {mode:interval,from:...,to:...},
         {mode:absolute,from:...} or {mode:all,from:...}. Confirm the lower bound for all.
         Use minute-aligned ISO timestamps with timezone. End is exclusive.

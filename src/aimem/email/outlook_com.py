@@ -201,10 +201,12 @@ class OutlookCOMBackend(EmailBackend):
             return {"paths": sorted(paths), "truncated": False}
         return self._runner.submit(lambda: self._retry(work)).result(timeout=90)
 
-    def search(self, query, folder="Inbox", days=30, limit=10) -> list:
+    def search(self, query, folder="Inbox", days=30, limit=10, *, expected_identity=None) -> list:
         def work():
             ns = self._connect()
             f = self._folder(ns, folder)
+            if expected_identity is not None and (str(f.StoreID), str(f.EntryID)) != expected_identity:
+                raise FolderIdentityChanged("Outlook folder identity changed before search")
             since = (datetime.now() - timedelta(days=max(1, int(days)))
                      ).strftime("%m/%d/%Y %H:%M")
             items = f.Items
@@ -283,6 +285,23 @@ class OutlookCOMBackend(EmailBackend):
             return scan
         return self._runner.submit(
             lambda: self._retry(work)).result(timeout=180)
+
+    def pick_mail_folder(self):
+        """Interactive only. Never retry the dialog or return a COM object."""
+        from .scope import exact_folder_path, valid_folder_identity
+
+        def work():
+            selected = self._connect().PickFolder()
+            if selected is None:
+                return None
+            path = selected.FolderPath.lstrip("\\").replace("\\", "/")
+            identity = (selected.StoreID, selected.EntryID)
+            if (selected.DefaultItemType != 0 or not exact_folder_path(path)
+                    or not valid_folder_identity(identity)):
+                raise ValueError("Select an exact mail folder")
+            return path, identity
+
+        return self._runner.submit(work).result(timeout=120)
 
     def folder_identity(self, folder) -> tuple[str, str]:
         """Resolve a selected path without enumerating any items."""

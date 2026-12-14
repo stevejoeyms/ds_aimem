@@ -63,6 +63,22 @@ class OutlookMailItemTest(unittest.TestCase):
         self.backend = OutlookCOMBackend(InlineSta())
         self.backend._ns = SimpleNamespace(Folders=[account], GetItemFromID=self.resolve)
 
+    def test_native_picker_and_replaced_folder(self):
+        folder = self.backend._ns.Folders[0].Folders[0]
+        folder.FolderPath = r"\\Account\CAC"
+        folder.DefaultItemType = 0
+        folder.StoreID, folder.EntryID = "store", "folder"
+        self.backend._ns.PickFolder = lambda: folder
+        self.assertEqual(self.backend.pick_mail_folder(), ("Account/CAC", ("store", "folder")))
+        folder.DefaultItemType = 1
+        with self.assertRaises(ValueError):
+            self.backend.pick_mail_folder()
+        self.backend._ns.PickFolder = lambda: None
+        self.assertIsNone(self.backend.pick_mail_folder())
+        from aimem.email.outlook_com import FolderIdentityChanged
+        with self.assertRaises(FolderIdentityChanged):
+            self.backend.search("", "Account/CAC", expected_identity=("store", "old"))
+
     def resolve(self, entry_id):
         self.lookups.append(entry_id)
         return next(x for x in self.items if x.Class == 43 and x.EntryID == entry_id)
