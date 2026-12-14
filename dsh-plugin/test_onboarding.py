@@ -118,7 +118,7 @@ class Onboarding(unittest.TestCase):
             backend = com.return_value
             backend.pick_mail_folder.side_effect = [("A/B", ("s","b")), ("A/C", ("s","c"))]
             backend.folder_identity.side_effect = [("s","b"), ("s","c")]
-            result = self.picker(pick_count=2)
+            result = self.picker(pick_count=2, background=False)
             self.assertEqual(result["outlook"]["status"], "ok", result)
             self.assertEqual(scan.call_args.args[3], ("A/B", "A/C"))
             saved = Config.load().email
@@ -146,7 +146,7 @@ class Onboarding(unittest.TestCase):
             self.assertEqual(runtime.setup_memory(["dsh"], False, False, "initial")["outlook"]["status"], "disabled")
 
     def test_picker_concurrent_edit(self):
-        def edit(count):
+        def edit(count, *, background):
             self.cfg.email.update(plugin_outlook_enabled=False)
             self.cfg.save()
             return {"A/B":["s","b"]}
@@ -269,13 +269,15 @@ class MailInitialization(unittest.TestCase):
         cfg = Config()
         cfg.email.update(budget={"max_windows_per_folder": 1})
         cfg.save()
-        self.scope = dict(pick=True, background=True, history={"mode":"recent_days","days":90},
+        self.scope = dict(pick_count=2, background=True, history={"mode":"recent_days","days":90},
                           exclude=["workflow"], senders=[], keywords=[])
         self.selected = {"Account/Inbox":["store","inbox"], "Account/Inbox/项目":["store","project"]}
 
     def start(self):
-        with patch.object(runtime, "_pick_tree", return_value=self.selected):
+        with patch.object(runtime, "_pick_outlook", return_value=self.selected) as picker:
+            self.scope["pick_count"] = len(self.selected)
             result = runtime.setup_memory([], False, False, "initial", self.scope)
+        picker.assert_called_once_with(len(self.selected), background=True)
         self.assertEqual(result.get("outcome"), "initialization_queued", result)
         self.assertEqual(result["outlook"]["status"], "disabled")
         self.job = result["initialization"]
@@ -356,30 +358,51 @@ class MailInitialization(unittest.TestCase):
             com.return_value.scan_window.assert_not_called()
 
     def test_picker_and_schema(self):
-        import subprocess
         server, api = runtime.create_server()
         self.addCleanup(api.conn.close)
         tools = {t.name:t for t in asyncio.run(server.list_tools())}
         schema = tools["setup_memory"].inputSchema["properties"]["mail"]
         self.assertIn("senders", json.dumps(schema))
-        with patch.dict(os.environ, SystemRoot="C:/Windows"), patch.object(subprocess,"run") as run, \
-             patch.object(subprocess,"CREATE_NO_WINDOW",0,create=True), \
-             patch("aimem.email.outlook_com.OutlookCOMBackend") as com:
-            backend = com.return_value
-            backend.folder_identity.side_effect = lambda f:tuple(self.selected[f])
-            rows = [["\\\\" + f.replace("/","\\"),*v] for f,v in self.selected.items()]
-            run.return_value.stdout = json.dumps(rows).encode()
-            self.assertEqual(runtime._pick_tree(), self.selected)
-            run.return_value.stdout = json.dumps(rows*2).encode()
-            with self.assertRaises(ValueError):
-                runtime._pick_tree()
-            run.return_value.stdout = b""
-            self.assertIsNone(runtime._pick_tree())
+        self.assertIn("pick_count", json.dumps(schema))
+        self.assertNotIn('"pick"', json.dumps(schema))
+        with patch.object(runtime, "_pick_outlook") as picker:
+            for value in [True, 0, 21, 1.5, "3", None]:
+                bad = dict(self.scope, pick_count=value)
+                result = runtime.setup_memory([],False,False,"initial",bad)
+                self.assertEqual(result["field"], "mail.pick_count")
+            old = dict(self.scope, pick=True)
+            del old["pick_count"]
+            self.assertEqual(runtime.setup_memory([],False,False,"initial",old)["status"], "invalid_arguments")
             bad = dict(self.scope)
             del bad["senders"]
-            result = runtime.setup_memory([],False,False,"initial",bad)
-            self.assertIn("senders",result["hint"])
-            self.assertEqual(run.call_count,3)
+            self.assertIn("senders", runtime.setup_memory([],False,False,"initial",bad)["hint"])
+            picker.assert_not_called()
+
+    def test_native_counts_and_atomic_abort(self):
+        with patch("aimem.email.outlook_com.OutlookCOMBackend") as com, patch("ctypes.windll", create=True) as win:
+            backend = com.return_value
+            backend.folder_identity.side_effect = lambda path: ("store", path)
+            win.user32.MessageBoxW.return_value = 6
+            for count in (1, 3, 5, 8, 20):
+                with self.subTest(count=count):
+                    backend.reset_mock()
+                    win.reset_mock()
+                    paths = [f"账户/目录{i}" for i in range(count)]
+                    backend.pick_mail_folder.side_effect = [(p, ("store", p)) for p in paths]
+                    self.assertEqual(list(runtime._pick_outlook(count, background=True)), paths)
+                    self.assertEqual(backend.pick_mail_folder.call_count, count)
+                    win.user32.MessageBoxW.assert_called_once()
+                    self.assertIn("自动分批", win.user32.MessageBoxW.call_args.args[1])
+            win.reset_mock()
+            first = ("A/B", ("store", "A/B"))
+            before = (self.home/"config.json").read_bytes()
+            for second in (None, first, ("A/C", first[1])):
+                backend.pick_mail_folder.side_effect = [first, second]
+                result = runtime.setup_memory([], False, False, "initial", self.scope)
+                self.assertEqual(result["status"], "not_started")
+                self.assertEqual((self.home/"config.json").read_bytes(), before)
+                self.assertIsNone(runtime.mail_job.status(self.home))
+            win.user32.MessageBoxW.assert_not_called()
 
     def test_worker_drains_without_followup_after_restart(self):
         from aimem.email.backend import RecentEmailScan

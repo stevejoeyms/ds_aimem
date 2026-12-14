@@ -138,45 +138,14 @@ def memory_options(include_outlook=False):
     return result
 
 
-def _pick_tree():
-    import subprocess
-    from aimem.email.outlook_com import OutlookCOMBackend
-    from aimem.email.scope import exact_folder_path, valid_folder_identity
-
-    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    proc = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-STA",
-                           "-Command", (ROOT / "outlook-tree.ps1").read_text(encoding="utf-8-sig")],
-                          stdin=subprocess.DEVNULL, capture_output=True, check=True,
-                          timeout=600, creationflags=subprocess.CREATE_NO_WINDOW)
-    if not proc.stdout.strip():
-        return None
-    rows = json.loads(proc.stdout.decode("utf-8-sig"))
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 20:
-        raise ValueError("invalid selection")
-    backend = OutlookCOMBackend()
-    try:
-        result = {}
-        for raw, store, entry in rows:
-            path = raw.lstrip("\\").replace("\\", "/")
-            pair = [store, entry]
-            if (not exact_folder_path(path) or not valid_folder_identity(pair)
-                    or path in result or pair in result.values()
-                    or backend.folder_identity(path) != tuple(pair)):
-                raise ValueError("invalid binding")
-            result[path] = pair
-        return result
-    finally:
-        backend.close()
-
-
 MAIL_HINT = ("请把 history、exclude、senders、keywords 全部放入 mail，后三项为数组。"
-             "新授权用 mail.pick=true，沿用授权用 mail.folders，二选一。"
+             "新授权用 mail.pick_count（1–20 的整数），沿用授权用 mail.folders，二选一。"
              "例如 mail.history={\"mode\":\"recent_days\",\"days\":90}。")
 MailOptions = Annotated[dict, WithJsonSchema({
     "type": "object", "additionalProperties": False,
     "required": ["history", "exclude", "senders", "keywords"],
     "properties": {
-        "pick": {"type": "boolean", "const": True},
+        "pick_count": {"type": "integer", "minimum": 1, "maximum": 20},
         "background": {"type": "boolean", "description": "Run this confirmed finite initialization to completion"},
         "history": {"type": "object", "required": ["mode"], "additionalProperties": False,
                     "properties": {"mode": {"enum": ["recent_days", "absolute", "interval", "all"]},
@@ -184,11 +153,11 @@ MailOptions = Annotated[dict, WithJsonSchema({
                                    "from": {"type": "string"}, "to": {"type": "string"}}},
         **{key: {"type": "array", "items": {"type": "string"}}
            for key in ("folders", "exclude", "senders", "keywords")}},
-    "oneOf": [{"required": ["pick"]}, {"required": ["folders"]}]
+    "oneOf": [{"required": ["pick_count"]}, {"required": ["folders"]}]
 })]
 
 
-def _pick_outlook(count):
+def _pick_outlook(count, *, background):
     import ctypes
     from aimem.email.outlook_com import OutlookCOMBackend
 
@@ -200,12 +169,13 @@ def _pick_outlook(count):
             if choice is None:
                 return None
             folder, identity = choice
-            if folder in bindings or backend.folder_identity(folder) != identity:
+            if folder in bindings or list(identity) in bindings.values() or backend.folder_identity(folder) != identity:
                 raise ValueError("Duplicate or ambiguous folder")
             bindings[folder] = list(identity)
-        prompt = ("允许 AIMem 访问以下文件夹并立即按本次设置同步邮件吗？\n"
-                  "这会替换原有邮件授权，允许今后按需查询，不会自动同步邮件。\n\n"
-                  + "\n".join(bindings))
+        mode = "按本次范围自动分批导入，完成后停止。" if background else "按本次范围同步一轮。"
+        prompt = (f"允许 AIMem 访问以下 {count} 个邮件文件夹吗？\n"
+                  "这会替换原授权，允许今后按需查询，不含子目录。\n"
+                  + mode + "不会定期收取新邮件。\n\n" + "\n".join(bindings))
         # Yes/No, default No, foreground. A failed dialog is never consent.
         if ctypes.windll.user32.MessageBoxW(None, prompt, "本地记忆 · Outlook 授权", 0x10124) != 6:
             return None
@@ -224,29 +194,28 @@ def setup_memory(sources, history_ai, incremental_ai, revision, mail=None):
     if mail is not None and not isinstance(mail, dict):
         return invalid
     mail = dict(mail) if mail is not None else None
-    background = mail.pop("background", mail.get("pick") is True) if mail is not None else False
+    background = mail.pop("background", "pick_count" in mail) if mail is not None else False
     if type(background) is not bool:
         return dict(invalid, field="mail.background")
     if mail is not None:
         missing = sorted({"history", "exclude", "senders", "keywords"} - mail.keys())
         if missing:
             return dict(invalid, missing=["mail." + field for field in missing])
-    if mail is not None and ("pick_count" in mail or "pick" in mail):
+    if mail is not None and "pick" in mail:
+        return dict(invalid, field="mail.pick_count")
+    if mail is not None and "pick_count" in mail:
         if revision != cfg.llm.get("summary_since", "initial"):
             return {"status": "stale", "reason": "refresh_options"}
-        tree = "pick" in mail
-        if tree and (mail.pop("pick") is not True or "pick_count" in mail):
-            return dict(invalid, field="mail.pick")
-        count = mail.pop("pick_count", 1)
+        count = mail.pop("pick_count")
         if type(count) is not int or not 1 <= count <= 20 or "folders" in mail:
-            return invalid
+            return dict(invalid, field="mail.pick_count")
         try:
             validate(dict(mail, folders=["local/pending"]), ["local/pending"])
         except (ValueError, OverflowError, TypeError):
             return invalid
         hint = "请询问是否先跳过邮件，确认后不传 mail 继续设置其他来源。"
         try:
-            bindings = _pick_tree() if tree else _pick_outlook(count)
+            bindings = _pick_outlook(count, background=background)
         except Exception:
             return {"status": "not_started", "reason": "outlook_picker_unavailable",
                     "hint": "检查经典 Outlook 是否已登录，并选择不同的邮件文件夹。" + hint}
@@ -279,7 +248,7 @@ def setup_memory(sources, history_ai, incremental_ai, revision, mail=None):
                 except (ValueError, OverflowError):
                     return {"status": "not_started", "reason": "invalid_or_unauthorized_mail_scope", "hint": MAIL_HINT}
                 if background and not mail_job.bound(email, mail):
-                    return {"status": "not_started", "reason": "reselect_folders", "hint": "请重新勾选并确认目录身份。"}
+                    return {"status": "not_started", "reason": "reselect_folders", "hint": "请重新选择并确认目录身份。"}
                 email["memory_scope"] = mail
             else:
                 email.pop("memory_scope", None)
@@ -1153,7 +1122,7 @@ def admin_status() -> dict:
     home = cfg.home
     db_path = Path(cfg.db_path)
     status: dict = {
-        "ok": True, "version": "0.1.33", "initialization": mail_job.status(home), "home": str(home), "db": db_path.is_file(),
+        "ok": True, "version": "0.1.34", "initialization": mail_job.status(home), "home": str(home), "db": db_path.is_file(),
         "memories": {}, "active": 0, "candidates": 0, "evidence": 0,
         "embedded_active": 0, "embedding_model": "", "conflicts": 0,
         "last_success_at": None, "last_attempt_at": None, "last_error": None,
@@ -1386,7 +1355,7 @@ def create_server(api: LocalApi | None = None):
         "Call memory_graph(evidence_only=True) for multi-hop entity relations. "
         "For 设置本地记忆 use memory_options, then setup_memory once after explicit confirmation of "
         "sources, history_ai and incremental_ai. Never change LLM grants. After Outlook opt-in ask to reuse, pick locally or skip. "
-        "After approval use mail.pick=true for multi-selection. Explain finite automatic batches and pass mail.background=true for confirmed initialization. Never loop sync_now. Never use shell commands. "
+        "For new grants ask how many folders (1, 3, 5 or custom 1-20). After approval use mail.pick_count for consecutive single selections. Explain finite automatic batches and pass mail.background=true for confirmed initialization. Never loop sync_now. Never use shell commands. "
         "For 立即同步 use sync_now without Outlook unless explicitly requested. "
         "Live Outlook mail is read only on explicit request, inside owner-configured folders."
     )
@@ -1406,10 +1375,12 @@ def create_server(api: LocalApi | None = None):
         """Apply confirmed choices once. Use revision from memory_options. Ask separately about
         history_ai and incremental_ai. Omit mail to skip Outlook. Never change model grants.
         After explaining and confirming automatic finite batches use e.g.
-        mail={"pick":true,"background":true,"history":{"mode":"recent_days","days":90},
+        mail={"pick_count":3,"background":true,"history":{"mode":"recent_days","days":90},
               "exclude":[],"senders":[],"keywords":[]}. Use confirmed default_exclusions or edits,
         exact sender names or addresses and subject substrings. All filters go INSIDE mail.
-        To reuse replace pick with folders (subset of granted_folders). Never ask for a count.
+        For new grants ask for a count (1, 3, 5 or custom 1-20). Use one setup call.
+        Classic Outlook opens once per folder, followed by one confirmation. Never retry cancellation.
+        To reuse replace pick_count with folders (subset of granted_folders), without asking for a count.
         history supports positive days, interval with from/to, absolute or all with confirmed from.
         Use minute-aligned ISO with timezone. End exclusive. A queued job needs no follow-up.
         Invalid scope stops setup. Offer to retry without mail. Never infer permission from history."""

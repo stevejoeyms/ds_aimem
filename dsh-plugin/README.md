@@ -1,4 +1,4 @@
-# aimem · DeepSeek Harness 本地个人记忆 0.1.33
+# aimem · DeepSeek Harness 本地个人记忆 0.1.34
 
 以下为 Windows 候选包的安装说明，实机验收见仓库 E2E.md。
 
@@ -22,12 +22,12 @@
 
 ## 导入与使用
 
-1. **全新安装**：Harness → 插件 → 添加插件 → 安装第三方插件，填写 `aimem-memory-0.1.33-win-x64.tgz` 的绝对路径，不用解压。
+1. **全新安装**：Harness → 插件 → 添加插件 → 安装第三方插件，填写 `aimem-memory-0.1.34-win-x64.tgz` 的绝对路径，不用解压。
 2. **覆盖升级（避免 Windows 文件占用 `EPERM`）**：完全退出 DSH Desktop 后执行（或先在 UI 卸载旧版、重启 Desktop 后再装新包）：
 
    ```powershell
    dsh plugin --profile desktop remove @local/aimem-memory
-   dsh plugin --profile desktop add '<绝对路径>\aimem-memory-0.1.33-win-x64.tgz'
+   dsh plugin --profile desktop add '<绝对路径>\aimem-memory-0.1.34-win-x64.tgz'
    ```
 
 3. 打开左侧「本地记忆」面板；先看状态，再决定「设置记忆」或「立即同步」。
@@ -70,7 +70,7 @@
 
 ## Outlook 与本地查询
 
-在「设置记忆」选 Outlook，可沿用授权、重新选择或先跳过。使用 Windows 经典 Outlook 时，在本机窗口一次勾选最多 20 个邮件文件夹。父目录不会自动包含子目录。确认后替换原授权，取消则保留原设置。若打不开，可以回复「跳过邮件，继续设置对话」。
+在「设置记忆」选 Outlook，可沿用授权、重新选择或先跳过。使用 Windows 经典 Outlook 时，选择 1、3、5 个或自定义数量（1–20 个）。每个经典 Outlook 弹窗只选一个目录。选完后统一核对列表并确认。父目录不会自动包含子目录。确认后替换原授权，取消则保留原设置。若打不开，可以回复「跳过邮件，继续设置对话」。
 
 确认后，本次邮件初始化按固定时间范围自动分批完成，无需每轮回复。保持 DSH 和经典 Outlook 可用，退出后下次启动插件时从已完成的窗口继续。面板显示进度和结果，可暂停、继续或取消。暂停或取消在当前扫描窗口结束后生效，已入库的邮件会保留。若连续无进展，请检查 Outlook 连接后点「继续」。目录或授权变化时请重新设置。初始化完成后不会自动收取新邮件。
 

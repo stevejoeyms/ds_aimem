@@ -1,6 +1,6 @@
 {
   "name": "@local/aimem-memory",
-  "version": "0.1.33",
+  "version": "0.1.34",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -24,7 +24,6 @@
     "plugin_runtime.py",
     "sync_receipt.py",
     "mail_job.py",
-    "outlook-tree.ps1",
     "embedding_runtime.py",
     "cordis.patch.yml",
     "icon.svg",

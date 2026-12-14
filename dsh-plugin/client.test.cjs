@@ -190,9 +190,9 @@ test('digest entries open a new session with the prompt and never submit', async
   assert.match(init, /本次是否用 AI 总结历史对话/);
   assert.match(init, /今后新增对话是否自动用 AI 总结/);
   assert.match(init, /仅当我选邮件/);
-  assert.match(init, /经典 Outlook.*先跳过.*pick=true.*不自动重试/);
+  assert.match(init, /经典 Outlook.*先跳过.*1 个、3 个、5 个.*自定义.*pick_count.*不自动重试/);
   assert.match(init, /mail.background=true/);
-  assert.doesNotMatch(init, /pick_count/);
+  assert.doesNotMatch(init, /mail\.pick=true|多选框/);
   assert.match(init, /Jira .*Confluence/);
   assert.match(init, /等我确认/);
   assert.match(incr, /立即同步/);
