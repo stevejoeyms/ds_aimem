@@ -36,7 +36,7 @@ def disk_fingerprint(root: Path | None = None) -> str:
     plugin = root.parent.parent
     if (plugin / "dsh-plugin").is_dir():
         plugin /= "dsh-plugin"
-    files.extend(plugin / name for name in ("plugin_runtime.py", "sync_receipt.py"))
+    files.extend(plugin / name for name in ("plugin_runtime.py", "sync_receipt.py", "mail_job.py", "outlook-tree.ps1"))
     h = hashlib.sha256()
     for fp in sorted(files, key=lambda p: str(p)):
         h.update(str(fp.name).encode("utf-8"))

@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import types
+import pydantic  # Load native types before emulating the Windows runtime.
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1219,7 +1220,8 @@ class ReceiptMergeTest(unittest.TestCase):
             record(cfg, {"status": "ok", "finished_at": "b", "outlook": {"status": "disabled"}})
             with closing(connect(cfg.db_path)) as conn:
                 result = read(conn)
-                self.assertEqual(result["latest"]["outlook"], mail)
+                self.assertEqual(result["latest"]["outlook"], {"status": "disabled"})
+                self.assertEqual(result["latest"]["last_mail"], dict(mail, finished_at="a"))
                 self.assertEqual(result["last_attempt_at"], "b")
 
 
@@ -1249,7 +1251,7 @@ class ScopeSettingsTest(unittest.TestCase):
                  mock.patch.object(plugin_runtime,"sync_lock",return_value=nullcontext()), \
                  mock.patch.object(plugin_runtime,"_sync_and_record",return_value={"status":"ok","sources":{"dsh":{"files":1}}}) as sync:
                 result=plugin_runtime.sync_now(include_outlook=True)
-                sync.assert_called_once_with(cfg)
+                sync.assert_called_once_with(cfg, trigger="manual")
                 self.assertFalse(cfg.email["sync_enabled"])
                 self.assertEqual(result["sources"]["dsh"]["files"],1)
                 self.assertEqual(result["outlook"]["reason"],"outlook_access_not_granted")

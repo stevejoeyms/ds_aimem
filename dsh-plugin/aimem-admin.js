@@ -64,6 +64,11 @@ export function createAdminHandler(run, readModels) {
       }
       if (action === 'status') {
         if (Object.keys(request).length !== 1) return error('invalid_request')
+      } else if (action === 'mailJob') {
+        const data = request.payload
+        if (Object.keys(request).length !== 2 || !data || Object.keys(data).length !== 2
+          || typeof data.id !== 'string' || !/^[a-f0-9]{32}$/.test(data.id)
+          || !['pause', 'resume', 'cancel'].includes(data.command)) return error('invalid_request')
       } else if (action === 'saveLlm') {
         if (Object.keys(request).length !== 2 || !validSave(request.payload)) return error('invalid_request')
       } else {
@@ -98,7 +103,7 @@ export function createAdminRunner(launch) {
     }
     // The status read reports the harness model through this loopback bridge.
     Object.assign(env, launchEnv || {})
-    const child = spawn(command, [...args, action === 'saveLlm' ? 'admin-set-llm' : 'admin-status'], {
+    const child = spawn(command, [...args, action === 'mailJob' ? 'admin-mail-job' : action === 'saveLlm' ? 'admin-set-llm' : 'admin-status'], {
       shell: false, windowsHide: true, env, stdio: ['pipe', 'pipe', 'ignore'],
     })
     const chunks = []
@@ -126,7 +131,7 @@ export function createAdminRunner(launch) {
       }
     })
     if (signal.aborted) stop()
-    else child.stdin.end(action === 'saveLlm' ? JSON.stringify(payload) : '')
+    else child.stdin.end(action === 'saveLlm' || action === 'mailJob' ? JSON.stringify(payload) : '')
   })
 }
 

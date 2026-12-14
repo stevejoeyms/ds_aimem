@@ -1,4 +1,4 @@
-# aimem · DeepSeek Harness 本地个人记忆 0.1.32
+# aimem · DeepSeek Harness 本地个人记忆 0.1.33
 
 以下为 Windows 候选包的安装说明，实机验收见仓库 E2E.md。
 
@@ -22,12 +22,12 @@
 
 ## 导入与使用
 
-1. **全新安装**：Harness → 插件 → 添加插件 → 安装第三方插件，填写 `aimem-memory-0.1.32-win-x64.tgz` 的绝对路径，不用解压。
+1. **全新安装**：Harness → 插件 → 添加插件 → 安装第三方插件，填写 `aimem-memory-0.1.33-win-x64.tgz` 的绝对路径，不用解压。
 2. **覆盖升级（避免 Windows 文件占用 `EPERM`）**：完全退出 DSH Desktop 后执行（或先在 UI 卸载旧版、重启 Desktop 后再装新包）：
 
    ```powershell
    dsh plugin --profile desktop remove @local/aimem-memory
-   dsh plugin --profile desktop add '<绝对路径>\aimem-memory-0.1.32-win-x64.tgz'
+   dsh plugin --profile desktop add '<绝对路径>\aimem-memory-0.1.33-win-x64.tgz'
    ```
 
 3. 打开左侧「本地记忆」面板；先看状态，再决定「设置记忆」或「立即同步」。
@@ -70,7 +70,9 @@
 
 ## Outlook 与本地查询
 
-在「设置记忆」的对话里选 Outlook，可沿用授权、重新选择或跳过。确认范围后，Windows 经典 Outlook 每次弹窗选一个邮件文件夹。最后核对完整列表，点「是」替换原授权并按设置同步一次。取消或打不开可回复「跳过邮件，继续设置对话」。跳过不会撤销旧授权，后台不会自动读取邮件。
+在「设置记忆」选 Outlook，可沿用授权、重新选择或先跳过。使用 Windows 经典 Outlook 时，在本机窗口一次勾选最多 20 个邮件文件夹。父目录不会自动包含子目录。确认后替换原授权，取消则保留原设置。若打不开，可以回复「跳过邮件，继续设置对话」。
+
+确认后，本次邮件初始化按固定时间范围自动分批完成，无需每轮回复。保持 DSH 和经典 Outlook 可用，退出后下次启动插件时从已完成的窗口继续。面板显示进度和结果，可暂停、继续或取消。暂停或取消在当前扫描窗口结束后生效，已入库的邮件会保留。若连续无进展，请检查 Outlook 连接后点「继续」。目录或授权变化时请重新设置。初始化完成后不会自动收取新邮件。
 
 高级用法可从本机 PowerShell 运行本地配置命令（将两个路径替换为本机 Harness Python 和已安装插件文件的实际路径）：
 
@@ -97,7 +99,7 @@
 - aimem decision show CAC UAT：读已投影事项及状态，不发送给模型。
 - aimem decision retract-evidence <evidence_id>：撤销这条证据对决策的影响，重导不会重新产生该影响；不删除历史原文。
 
-按回执的 windows_done、windows_total 和 remaining_days 查看邮件回填进度。一次同步不保证完成。后续需要明确请求继续同步邮件。
+按回执的 windows_done、windows_total 和 remaining_days 查看邮件回填进度。窗口数仅代表当前批次。初始化进度请看「邮件初始化」，手动同步仍只执行一轮。
 
 ## Regular 与定时任务
 
@@ -109,7 +111,7 @@
 - 先停止旧版 MCP，备份整个个人目录。首次打开旧版 v4 文件库会在同目录创建 SQLite 快照 `memory.db.pre-v5`，追加质量分列及裁决表。快照可能含旧凭据，按原库敏感级别保管。降级时先停服务，保留现有库和 WAL，恢复升级前完整备份。不要用旧进程打开新库。
 - 新写入的 memory.value、note、evidence.excerpt 及其全文索引会遮盖可识别的长密钥赋值、常见裸密钥和完整 PEM 私钥。规则无法识别全部格式，不会清洗旧库、原始日志、附件或其他派生数据。曾泄露的密钥应轮换。
 - 保留默认 0.9 规则。配置文件增加 `"quality":{"enabled":true}` 可选择 q1。只对模型候选按置信度、谓词、证据、重复和来源评分，默认 0.68 起晋级、0.50 以下否决、中间待审 30 天，到期在启用 q1 的同步中撤回。待审不会作为 active 结论召回。review_decision 保存最近裁决。可调用 `promote_policy.decide(conn, cfg, dry_run=True)` 预览。
-- 仅显式授权并调用 include_outlook 时回填。通过本机 select 绑定身份和历史起点，默认每文件夹 40 窗，每窗最多 33 天，每轮在窗口间检查 240 秒和 3 次错误预算。截断会缩窗，单封失败保留窗口待重试，持续失败需排查。无身份绑定的旧 history_from 配置保留旧路径。高级配置 email.history 支持 recent_days（days）、absolute 或 all（from）、interval（from 和 to，左闭右开），时间须有时区且分钟对齐。email.folder_plans 可按授权路径覆盖。重新选择或撤销授权会清除自定义历史范围。
+- 仅在明确确认邮件初始化或手动指定邮件同步时回填。通过本机 select 绑定身份和历史起点，默认每文件夹 40 窗，每窗最多 33 天，每轮在窗口间检查 240 秒和 3 次错误预算。截断会缩窗，单封失败保留窗口待重试，持续失败需排查。无身份绑定的旧 history_from 配置保留旧路径。高级配置 email.history 支持 recent_days（days）、absolute 或 all（from）、interval（from 和 to，左闭右开），时间须有时区且分钟对齐。email.folder_plans 可按授权路径覆盖。重新选择或撤销授权会清除自定义历史范围。
 - 面板保留最近一次邮件回执。stale_runtime 为真时请重启插件或 DSH。仅更换 Python 文件不会触发自动重启。
 - 仓库已带 build-assets/local-embed/models 下的 BGE 权重及 licenses/LICENSE-BGE.txt。Windows 构建仍需补齐 build-assets 的 site-packages、local-embed/bin、其他 licenses 文件（含 PROVENANCE.md）和 requirements-win-amd64-py312.lock。使用 MCP 1.28 至 1.x，执行 `python dsh-plugin/build_release.py`。解包后将 AIMEM_PACKAGED_ROOT 指到 package，AIMEM_TEST_PYTHON 指到 Harness Python 3.12，再从 dsh-plugin 执行 `node --test` 覆盖真实 admin 子进程。
 

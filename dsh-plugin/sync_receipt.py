@@ -24,20 +24,20 @@ def record(cfg, report):
         attempt_at = report.get("finished_at") or report.get("started_at")
         success_at = report.get("finished_at") if report.get("status") == "ok" else None
         err = None if report.get("status") == "ok" else (report.get("error_type") or report.get("status"))
-        # 被动同步（outlook=disabled）不得抹掉最近一次真实邮件运行的进度摘要：
-        # 面板依赖 latest.outlook 展示 windows_*/remaining_days/failures。
-        # 仅当新回执没有有效邮件段时，继承旧回执的 outlook 段（其余字段照常更新）。
         merged = dict(report)
-        new_ol = merged.get("outlook") or {}
-        if not isinstance(new_ol, dict) or new_ol.get("status") in (None, "disabled"):
-            try:
-                row = conn.execute("SELECT latest FROM plugin_sync_receipt WHERE id=1").fetchone()
-                if row and row[0]:
-                    old_ol = (json.loads(row[0]) or {}).get("outlook")
-                    if isinstance(old_ol, dict) and old_ol.get("status") not in (None, "disabled"):
-                        merged["outlook"] = old_ol
-            except Exception:
-                pass
+        mail = merged.get("outlook") or {}
+        if mail.get("status") not in (None, "disabled"):
+            merged["last_mail"] = dict(mail, finished_at=attempt_at)
+        else:
+            row = conn.execute("SELECT latest FROM plugin_sync_receipt WHERE id=1").fetchone()
+            if row:
+                try:
+                    old = json.loads(row[0])
+                    previous = old.get("last_mail") or old.get("outlook")
+                    if isinstance(previous, dict) and previous.get("status") not in (None, "disabled"):
+                        merged["last_mail"] = previous
+                except (ValueError, AttributeError, TypeError):
+                    pass
         conn.execute(
             "INSERT INTO plugin_sync_receipt(id, latest, last_success_at, last_attempt_at, last_error)"
             " VALUES(1, ?, ?, ?, ?)"

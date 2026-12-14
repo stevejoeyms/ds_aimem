@@ -71,6 +71,21 @@ window.__ModuleLoader__.load({
       return parts.join('，');
     }
 
+    function MailJob({ job, control }) {
+      const active = ['queued', 'running'].includes(job.state);
+      const canResume = ['paused', 'blocked'].includes(job.state);
+      const labels = { queued: '等待自动处理', running: '处理中', completed: '已完成',
+        paused: '已暂停', cancelled: '已取消', blocked: '进度停滞，请检查 Outlook 后继续',
+        invalidated: '授权或目录发生变化，请重新设置' };
+      return h('div', { style: S.note, role: 'status' },
+        h('strong', null, '邮件初始化 · ' + labels[job.state]),
+        ' · 已处理 ' + job.rounds + ' 轮 · 新增 ' + job.new + ' 封',
+        active || canResume ? h('div', null,
+          '剩余 ' + job.pending + ' 个文件夹。暂停或取消在当前扫描窗口结束后生效，已导入内容保留。',
+          h('button', { style: S.ghost, onClick: () => control(active ? 'pause' : 'resume') }, active ? '暂停' : '继续'),
+          h('button', { style: S.ghost, onClick: () => control('cancel') }, '取消初始化')) : null);
+    }
+
     function MailRunSummary({ run }) {
       const [open, toggle] = useState(false);
       const failures = Array.isArray(run.failures) ? run.failures.slice(0, 5) : [];
@@ -78,6 +93,7 @@ window.__ModuleLoader__.load({
       const pending = Math.max(0, ...days);
       return h('div', { style: { marginTop: 10, fontSize: 12, color: MUTED } },
         h('strong', { style: { color: TEXT } }, '最近邮件同步 · ' + mailProgress(run)),
+        run.finished_at ? h('div', null, fmtTime(run.finished_at)) : null,
         h('div', null, '新增 ' + (run.new || 0) + ' 封',
           pending ? '，进度最慢的文件夹剩余约 ' + pending.toFixed(1) + ' 天历史' : '',
           run.error_type ? '，' + run.error_type : ''),
@@ -141,8 +157,8 @@ window.__ModuleLoader__.load({
       return [
         '请帮我设置本地记忆。先读取现有选择，一次只问一个问题，最后列出范围和实际可用的能力，等我确认后再保存并同步。取消就不改。',
         '1. 希望记住哪些内容？可多选。首次默认 DSH，也列出检测到的其他 AI 助手和可选的 Outlook。',
-        '仅当我选邮件，先问「现在用经典 Outlook 选择文件夹授权，还是先跳过？」已有授权也可沿用。新授权将替换旧范围，问选几个（默认 1 个），最终确认后用 setup_memory 的 mail.pick_count 打开本机选择框，由我选择并确认。取消或打不开时问是否跳过邮件继续，不自动重试。',
-        '选邮件后再问时间（近 90 天、近 365 天、全部或自定义）以及还要排除什么。默认排除验证码、营销、系统提醒、Jira / Confluence 流程和订阅通知、审批提醒及自动报表。可调整，或按发件人和主题关键词排除，尽量保留人工讨论和决策。',
+        '仅当我选邮件，先问「现在用经典 Outlook 选择文件夹授权，还是先跳过？」已有授权也可沿用。新授权将替换旧范围，无需询问数量，最终确认后用 setup_memory 的 mail.pick=true 打开本机多选框，由我勾选。取消或打不开时问是否跳过邮件继续，不自动重试。',
+        '说明本次邮件初始化会在 DSH 运行时自动分批完成，可暂停或取消，不会定期收信。确认后传 mail.background=true，所有筛选都放在 mail 内。排队后不再要求我说继续。选邮件后再问时间（近 90 天、近 365 天、全部或自定义）以及还要排除什么。默认排除验证码、营销、系统提醒、Jira / Confluence 流程和订阅通知、审批提醒及自动报表。可调整，或按发件人和主题关键词排除，尽量保留人工讨论和决策。',
         '2. 本次是否用 AI 总结历史对话？说明可能的用量，不用也能在本地检索。',
         '3. 今后新增对话是否自动用 AI 总结？单独确认，不沿用上一个答案。',
         '只读模型状态。未就绪或未授权时说明仅本地处理，提示我自行去面板设置。不要更改模型、开关、外发授权或日程。邮件不参与 AI 总结。按实际回执说明结果和剩余进度。',
@@ -375,6 +391,25 @@ window.__ModuleLoader__.load({
 
       useEffect(() => { refresh(); }, [refresh]);
 
+      const job = status?.initialization;
+      useEffect(() => {
+        if (!['queued', 'running'].includes(job?.state)) return;
+        let disposed = false;
+        const timer = setInterval(async () => {
+          try {
+            const next = await api.status();
+            if (!disposed) setStatus(next);
+          } catch { /* Retry a busy local admin service on the next tick. */ }
+        }, 10000);
+        return () => { disposed = true; clearInterval(timer); };
+      }, [api, job?.id, job?.state]);
+      const control = async command => {
+        try {
+          const next = await api.mailJob({ id: job.id, command });
+          setStatus(current => ({ ...current, initialization: next.initialization }));
+        } catch { setError('任务状态已变化或服务繁忙，请刷新后重试。'); }
+      };
+
       const saveLlm = useCallback(async payload => {
         const next = await api.saveLlm(payload);
         setStatus(current => current ? { ...current, llm: { ...current.llm, ...next } } : current);
@@ -466,6 +501,8 @@ window.__ModuleLoader__.load({
               '上次成功同步：' + (status ? fmtTime(status.last_success_at) : '—')
               + (status && status.last_error ? '；最近错误：' + status.last_error : '')
               + '。邮件范围：' + mailRange(status) + '。'),
+            status?.trigger ? h('div', { style: S.hint }, '最近同步来源 · ' +
+              ({ manual: '手动', startup: '启动', idle: '空闲', setup: '设置记忆', initialization: '邮件初始化' })[status.trigger]) : null,
             status && status.outlook && status.outlook.last_run
               ? h(MailRunSummary, { run: status.outlook.last_run }) : null),
 
@@ -486,6 +523,7 @@ window.__ModuleLoader__.load({
               }, digestBusy === 'incremental' ? '正在打开…' : '立即同步')),
             h('p', { style: S.note },
               '空闲时自动同步新增对话。要授权邮件，请在「设置记忆」中选 Outlook。'),
+            job ? h(MailJob, { job, control }) : null,
             status ? h(ScopeBox, { status }) : null,
           ),
 
@@ -549,6 +587,7 @@ window.__ModuleLoader__.load({
 
         const api = {
           status: () => call({ action: 'status' }),
+          mailJob: payload => call({ action: 'mailJob', payload }),
           models: options => call({ action: 'models', ...options && options.refresh ? { refresh: true } : {} }),
           saveLlm: async payload => {
             const result = await call({ action: 'saveLlm', payload });

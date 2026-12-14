@@ -257,3 +257,175 @@ class Onboarding(unittest.TestCase):
         self.assertTrue(any("SECOND" in x for x in self.calls))
         runtime.setup_memory(["dsh"], True, False, runtime.memory_options()["revision"])
         self.assertEqual(len(self.calls), 4)
+
+class MailInitialization(unittest.TestCase):
+    def setUp(self):
+        import threading
+        self.stop = threading.Event()
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, AIMEM_HOME=str(self.home), DSH_HOME=str(self.home)))
+        self.enterContext(patch.object(runtime, "writer_lock", lambda _: nullcontext()))
+        self.enterContext(patch.object(runtime, "_has_unembedded_active", return_value=False))
+        cfg = Config()
+        cfg.email.update(budget={"max_windows_per_folder": 1})
+        cfg.save()
+        self.scope = dict(pick=True, background=True, history={"mode":"recent_days","days":90},
+                          exclude=["workflow"], senders=[], keywords=[])
+        self.selected = {"Account/Inbox":["store","inbox"], "Account/Inbox/项目":["store","project"]}
+
+    def start(self):
+        with patch.object(runtime, "_pick_tree", return_value=self.selected):
+            result = runtime.setup_memory([], False, False, "initial", self.scope)
+        self.assertEqual(result.get("outcome"), "initialization_queued", result)
+        self.assertEqual(result["outlook"]["status"], "disabled")
+        self.job = result["initialization"]
+        self.assertNotIn("Account", json.dumps(self.job))
+
+    def step(self, sync=None):
+        cfg, _ = runtime.load_local()
+        with sync_lock(cfg.db_path):
+            runtime.mail_job.run_locked(cfg, sync or runtime._sync_and_record, self.stop)
+        return runtime.mail_job.status(self.home)
+
+    def control(self, command):
+        return runtime.mail_job.control(self.home, dict(command=command, id=self.job["id"]))
+
+    def test_real_windows_resume_and_finish(self):
+        from aimem.email.backend import RecentEmailScan
+        with patch("aimem.email.outlook_com.OutlookCOMBackend") as com:
+            backend = com.return_value
+            backend.folder_identity.side_effect = lambda f: tuple(self.selected[f])
+            backend.scan_window.return_value = RecentEmailScan([])
+            self.start()
+            com.assert_not_called()
+            self.assertEqual(self.step()["state"], "queued")
+            self.assertEqual(self.control("pause")["state"], "paused")
+            self.step()
+            self.assertEqual(backend.scan_window.call_count, 2)
+            self.control("resume")
+            self.step()
+            job = self.step()
+            self.assertEqual(job["state"], "completed", job)
+            self.assertEqual(job["rounds"], 3)
+            self.step()
+            runtime.sync_now(trigger="idle")
+            self.assertEqual(backend.scan_window.call_count, 6)
+            for folder in self.selected:
+                windows = [c.args[1] for c in backend.scan_window.call_args_list if c.args[0] == folder]
+                self.assertEqual(windows[-1].end.isoformat(), self.job["cutoff"])
+                self.assertEqual((windows[-1].end-windows[0].start).days, 90)
+                self.assertEqual(windows[0].end, windows[1].start)
+            panel = runtime.admin_status()
+            self.assertEqual(panel["trigger"], "idle")
+            self.assertEqual(panel["outlook"]["last_run"]["status"], "ok")
+
+    def test_cancel_during_window(self):
+        from aimem.email.backend import RecentEmailScan
+        def cancel(*args, **kwargs):
+            self.control("cancel")
+            return RecentEmailScan([])
+        self.start()
+        with patch("aimem.email.outlook_com.OutlookCOMBackend") as com:
+            backend = com.return_value
+            backend.folder_identity.side_effect = lambda f: tuple(self.selected[f])
+            backend.scan_window.side_effect = cancel
+            self.assertEqual(self.step()["state"], "cancelled")
+            self.step()
+            self.assertEqual(backend.scan_window.call_count, 1)
+
+    def test_stalls_stop_and_change_revokes(self):
+        self.start()
+        def stall(cfg, **kwargs):
+            return {"outlook":{"status":"partial","windows_done":0,"folders_pending":2}}
+        for _ in range(3):
+            job = self.step(stall)
+        self.assertEqual(job["state"], "blocked")
+        self.control("resume")
+        cfg = Config.load()
+        cfg.email["memory_scope"]["keywords"].append("private")
+        cfg.save()
+        self.assertEqual(self.step(self.fail)["state"], "invalidated")
+        with self.assertRaises(ValueError):
+            self.control("resume")
+
+    def test_identity_change_stops_every_folder(self):
+        self.start()
+        with patch("aimem.email.outlook_com.OutlookCOMBackend") as com:
+            com.return_value.folder_identity.side_effect = [("store","inbox"),("store","other")]
+            self.assertEqual(self.step()["state"], "invalidated")
+            com.return_value.scan_window.assert_not_called()
+
+    def test_picker_and_schema(self):
+        import subprocess
+        server, api = runtime.create_server()
+        self.addCleanup(api.conn.close)
+        tools = {t.name:t for t in asyncio.run(server.list_tools())}
+        schema = tools["setup_memory"].inputSchema["properties"]["mail"]
+        self.assertIn("senders", json.dumps(schema))
+        with patch.dict(os.environ, SystemRoot="C:/Windows"), patch.object(subprocess,"run") as run, \
+             patch.object(subprocess,"CREATE_NO_WINDOW",0,create=True), \
+             patch("aimem.email.outlook_com.OutlookCOMBackend") as com:
+            backend = com.return_value
+            backend.folder_identity.side_effect = lambda f:tuple(self.selected[f])
+            rows = [["\\\\" + f.replace("/","\\"),*v] for f,v in self.selected.items()]
+            run.return_value.stdout = json.dumps(rows).encode()
+            self.assertEqual(runtime._pick_tree(), self.selected)
+            run.return_value.stdout = json.dumps(rows*2).encode()
+            with self.assertRaises(ValueError):
+                runtime._pick_tree()
+            run.return_value.stdout = b""
+            self.assertIsNone(runtime._pick_tree())
+            bad = dict(self.scope)
+            del bad["senders"]
+            result = runtime.setup_memory([],False,False,"initial",bad)
+            self.assertIn("senders",result["hint"])
+            self.assertEqual(run.call_count,3)
+
+    def test_worker_drains_without_followup_after_restart(self):
+        from aimem.email.backend import RecentEmailScan
+        from unittest.mock import Mock
+        stop = Mock()
+        stop.is_set.return_value = False
+        stop.wait.side_effect = [False, True]
+        self.start()
+        with patch("aimem.email.outlook_com.OutlookCOMBackend") as com:
+            backend = com.return_value
+            backend.folder_identity.side_effect = lambda f: tuple(self.selected[f])
+            backend.scan_window.return_value = RecentEmailScan([])
+            runtime._mail_loop(stop)
+            self.assertEqual(runtime.mail_job.status(self.home)["rounds"], 1)
+            stop.wait.side_effect = [False, False, False, True]
+            runtime._mail_loop(stop)
+            self.assertEqual(runtime.mail_job.status(self.home)["state"], "completed")
+            self.assertEqual(backend.scan_window.call_count, 6)
+
+    def test_replacement_rejects_stale_control(self):
+        self.start()
+        cfg, _ = runtime.load_local()
+        next_job = runtime.mail_job.enqueue(cfg)
+        with self.assertRaises(ValueError):
+            self.control("cancel")
+        self.assertEqual(runtime.mail_job.status(self.home), next_job)
+
+    def test_five_folder_all_history_across_default_window_limit(self):
+        from datetime import datetime, timedelta, timezone
+        from aimem.email.backend import RecentEmailScan
+        self.selected = {f"Account/项目{i}":["store",str(i)] for i in range(5)}
+        cfg = Config.load()
+        cfg.email.pop("budget")
+        cfg.save()
+        floor = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(days=8505)
+        self.scope["history"] = {"mode":"all","from":floor.isoformat()}
+        self.start()
+        with patch("aimem.email.outlook_com.OutlookCOMBackend") as com:
+            backend = com.return_value
+            backend.folder_identity.side_effect = lambda f: tuple(self.selected[f])
+            backend.scan_window.return_value = RecentEmailScan([])
+            for _ in range(7):
+                final = self.step()
+            self.assertEqual(final["state"], "completed", final)
+            for folder in self.selected:
+                spans = [c.args[1] for c in backend.scan_window.call_args_list if c.args[0] == folder]
+                self.assertEqual(spans[0].start, floor)
+                self.assertEqual(spans[-1].end.isoformat(), final["cutoff"])
+                self.assertTrue(all(a.end == b.start for a,b in zip(spans, spans[1:])))

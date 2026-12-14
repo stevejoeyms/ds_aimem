@@ -1,6 +1,6 @@
 {
   "name": "@local/aimem-memory",
-  "version": "0.1.32",
+  "version": "0.1.33",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -23,6 +23,8 @@
     "aimem-llm-bridge.js",
     "plugin_runtime.py",
     "sync_receipt.py",
+    "mail_job.py",
+    "outlook-tree.ps1",
     "embedding_runtime.py",
     "cordis.patch.yml",
     "icon.svg",

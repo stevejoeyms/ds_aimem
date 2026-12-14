@@ -198,7 +198,7 @@ def _sync_email_backfill(cfg, store, backend_factory, folders):
     from .email.plan_spec import InvalidHistoryPlan, resolve_all
 
     ecfg = cfg.email or {}
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    now = ecfg.get("_cutoff") or datetime.now(timezone.utc).replace(second=0, microsecond=0)
     try:
         plans = resolve_all(ecfg, folders, now=now,
                             legacy_days_default=int(ecfg.get('sync_days', 3)))
@@ -233,6 +233,8 @@ def _sync_email_backfill(cfg, store, backend_factory, folders):
             except Exception:
                 identity_errors += 1
 
+        if identity_errors and "_cutoff" in ecfg:
+            return {"status": "failed", "folders_failed": identity_errors, "errors": identity_errors}
         usable = [p for p in plans if p.folder in identities]
         outcome = backfill.plan_windows(store.conn, usable, identities, now=now,
                                         budget=budget)
@@ -250,7 +252,7 @@ def _sync_email_backfill(cfg, store, backend_factory, folders):
 
         stats = backfill.run_batch(store.conn, outcome, backend, identities,
                                    scan=scan, ingest=ingest, now=now,
-                                   budget=budget)
+                                   budget=budget, stop=ecfg.get("_stop"))
     except Exception as exc:
         store.conn.rollback()
         return {'status': 'failed', 'error_type': type(exc).__name__,

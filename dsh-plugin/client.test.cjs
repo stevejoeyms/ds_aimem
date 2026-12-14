@@ -190,7 +190,9 @@ test('digest entries open a new session with the prompt and never submit', async
   assert.match(init, /本次是否用 AI 总结历史对话/);
   assert.match(init, /今后新增对话是否自动用 AI 总结/);
   assert.match(init, /仅当我选邮件/);
-  assert.match(init, /经典 Outlook.*先跳过.*pick_count.*不自动重试/);
+  assert.match(init, /经典 Outlook.*先跳过.*pick=true.*不自动重试/);
+  assert.match(init, /mail.background=true/);
+  assert.doesNotMatch(init, /pick_count/);
   assert.match(init, /Jira .*Confluence/);
   assert.match(init, /等我确认/);
   assert.match(incr, /立即同步/);
@@ -498,4 +500,29 @@ test('ScopeBox distinguishes empty sources, all-history floor, and legacy increm
   assert.match(text, /未选会话来源/);
   assert.match(text, /全部历史（自 2025-01-01 起）/);
   assert.match(text, /跟随模型与外发授权（未单独关闭）/);
+});
+
+test('mail initialization shows durable progress and controls the displayed job only', async () => {
+  const { plugin } = loadPlugin(React);
+  const { ctx, registrations } = fakeContext();
+  plugin.apply(ctx);
+  const main = registrations.find(entry => entry.options.name === 'main');
+  const job = { id: 'a'.repeat(32), state: 'paused', rounds: 2, new: 777, pending: 3 };
+  const calls = [];
+  const api = {
+    status: async () => ({ ...status, initialization: job }),
+    models: async () => catalog,
+    mailJob: async payload => {
+      calls.push(payload);
+      return { initialization: { ...job, state: 'cancelled' } };
+    },
+  };
+  let tree;
+  await act(async () => { tree = TestRenderer.create(React.createElement(main.component, { api })); });
+  assert.match(JSON.stringify(tree.toJSON()), /已暂停.*777.*剩余 3/);
+  const cancel = tree.root.findAllByType('button').find(b => b.props.children === '取消初始化');
+  await act(async () => { await cancel.props.onClick(); });
+  assert.equal(JSON.stringify(calls), JSON.stringify([{ id: job.id, command: 'cancel' }]));
+  assert.match(JSON.stringify(tree.toJSON()), /已取消/);
+  await act(async () => { tree.unmount(); });
 });

@@ -31,6 +31,8 @@ const pluginRuntime = packagedRoot ? path.join(packagedRoot, 'plugin_runtime.py'
     let called = 0;
     const handler = mod.createAdminHandler(async () => { called += 1; return { ok: true }; });
     const cases = [
+      { action: 'mailJob', payload: { id: 'a'.repeat(32), command: 'start' } },
+      { action: 'mailJob', payload: { id: '../x', command: 'resume' } },
       { action: 'status', extra: 1 },
       { action: 'saveLlm', payload: { enabled: 'yes' } },
       { action: 'saveLlm', payload: { enabled: true, allowed_sources: ['email'] } },

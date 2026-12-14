@@ -25,6 +25,10 @@ from contextlib import contextmanager
 import msvcrt
 import threading
 import time
+from typing import Annotated
+
+from pydantic import WithJsonSchema
+import mail_job
 
 from aimem.config import Config
 from aimem import runtime_freshness
@@ -43,7 +47,7 @@ def load_local() -> tuple[Config, bool]:
     if not prepared:
         cfg.sources = {"dsh": str(Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh") / "sessions")}
     # The legacy CLI setting is not a plugin sync grant. This override is
-    # in-memory only; only an authorized, explicit sync_now call can enable it.
+    # in-memory only. Explicit intake and confirmed finite jobs opt in per run.
     cfg.email = {**cfg.email, "sync_enabled": False, "scoped_folders": _local_outlook_grant(cfg.email)}
     # The model follows the harness selection (host ctx.llm bridge); the plugin
     # stores only digest preferences. Never persist the runtime-only overrides
@@ -103,6 +107,8 @@ def setup_sources(sources: list[str], outlook_sync: bool | None = None, outlook_
         if access is not None:
             cfg.email["plugin_outlook_enabled"] = access
         cfg.save()
+        if access is False:
+            mail_job.invalidate(cfg.home)
         return {"status": "configured", "sources": sorted(cfg.sources), "outlook_sync": False,
                 "outlook_access": _outlook_access(cfg.email),
                 "note": "This does not enable Outlook sync, delete existing data or schedule sync."}
@@ -130,6 +136,56 @@ def memory_options(include_outlook=False):
         result.update(granted_folders=list(_local_outlook_grant(cfg.email)) if _outlook_access(cfg.email) else [],
                       mail=cfg.email.get("memory_scope"), default_exclusions=list(CATEGORIES))
     return result
+
+
+def _pick_tree():
+    import subprocess
+    from aimem.email.outlook_com import OutlookCOMBackend
+    from aimem.email.scope import exact_folder_path, valid_folder_identity
+
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    proc = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-STA",
+                           "-Command", (ROOT / "outlook-tree.ps1").read_text(encoding="utf-8-sig")],
+                          stdin=subprocess.DEVNULL, capture_output=True, check=True,
+                          timeout=600, creationflags=subprocess.CREATE_NO_WINDOW)
+    if not proc.stdout.strip():
+        return None
+    rows = json.loads(proc.stdout.decode("utf-8-sig"))
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 20:
+        raise ValueError("invalid selection")
+    backend = OutlookCOMBackend()
+    try:
+        result = {}
+        for raw, store, entry in rows:
+            path = raw.lstrip("\\").replace("\\", "/")
+            pair = [store, entry]
+            if (not exact_folder_path(path) or not valid_folder_identity(pair)
+                    or path in result or pair in result.values()
+                    or backend.folder_identity(path) != tuple(pair)):
+                raise ValueError("invalid binding")
+            result[path] = pair
+        return result
+    finally:
+        backend.close()
+
+
+MAIL_HINT = ("请把 history、exclude、senders、keywords 全部放入 mail，后三项为数组。"
+             "新授权用 mail.pick=true，沿用授权用 mail.folders，二选一。"
+             "例如 mail.history={\"mode\":\"recent_days\",\"days\":90}。")
+MailOptions = Annotated[dict, WithJsonSchema({
+    "type": "object", "additionalProperties": False,
+    "required": ["history", "exclude", "senders", "keywords"],
+    "properties": {
+        "pick": {"type": "boolean", "const": True},
+        "background": {"type": "boolean", "description": "Run this confirmed finite initialization to completion"},
+        "history": {"type": "object", "required": ["mode"], "additionalProperties": False,
+                    "properties": {"mode": {"enum": ["recent_days", "absolute", "interval", "all"]},
+                                   "days": {"type": "integer", "minimum": 1},
+                                   "from": {"type": "string"}, "to": {"type": "string"}}},
+        **{key: {"type": "array", "items": {"type": "string"}}
+           for key in ("folders", "exclude", "senders", "keywords")}},
+    "oneOf": [{"required": ["pick"]}, {"required": ["folders"]}]
+})]
 
 
 def _pick_outlook(count):
@@ -164,20 +220,33 @@ def setup_memory(sources, history_ai, incremental_ai, revision, mail=None):
     from aimem.extraction_policy import allows
     cfg, _ = load_local()
     bindings = None
-    if isinstance(mail, dict) and "pick_count" in mail:
+    invalid = {"status": "invalid_arguments", "hint": MAIL_HINT}
+    if mail is not None and not isinstance(mail, dict):
+        return invalid
+    mail = dict(mail) if mail is not None else None
+    background = mail.pop("background", mail.get("pick") is True) if mail is not None else False
+    if type(background) is not bool:
+        return dict(invalid, field="mail.background")
+    if mail is not None:
+        missing = sorted({"history", "exclude", "senders", "keywords"} - mail.keys())
+        if missing:
+            return dict(invalid, missing=["mail." + field for field in missing])
+    if mail is not None and ("pick_count" in mail or "pick" in mail):
         if revision != cfg.llm.get("summary_since", "initial"):
             return {"status": "stale", "reason": "refresh_options"}
-        mail = dict(mail)
-        count = mail.pop("pick_count")
+        tree = "pick" in mail
+        if tree and (mail.pop("pick") is not True or "pick_count" in mail):
+            return dict(invalid, field="mail.pick")
+        count = mail.pop("pick_count", 1)
         if type(count) is not int or not 1 <= count <= 20 or "folders" in mail:
-            return {"status": "invalid_arguments"}
+            return invalid
         try:
             validate(dict(mail, folders=["local/pending"]), ["local/pending"])
         except (ValueError, OverflowError, TypeError):
-            return {"status": "invalid_arguments"}
+            return invalid
         hint = "请询问是否先跳过邮件，确认后不传 mail 继续设置其他来源。"
         try:
-            bindings = _pick_outlook(count)
+            bindings = _pick_tree() if tree else _pick_outlook(count)
         except Exception:
             return {"status": "not_started", "reason": "outlook_picker_unavailable",
                     "hint": "检查经典 Outlook 是否已登录，并选择不同的邮件文件夹。" + hint}
@@ -208,7 +277,9 @@ def setup_memory(sources, history_ai, incremental_ai, revision, mail=None):
                 try:
                     validate(mail, _local_outlook_grant(email) if _outlook_access(email) else ())
                 except (ValueError, OverflowError):
-                    return {"status": "not_started", "reason": "invalid_or_unauthorized_mail_scope"}
+                    return {"status": "not_started", "reason": "invalid_or_unauthorized_mail_scope", "hint": MAIL_HINT}
+                if background and not mail_job.bound(email, mail):
+                    return {"status": "not_started", "reason": "reselect_folders", "hint": "请重新勾选并确认目录身份。"}
                 email["memory_scope"] = mail
             else:
                 email.pop("memory_scope", None)
@@ -223,10 +294,16 @@ def setup_memory(sources, history_ai, incremental_ai, revision, mail=None):
             _write_config_data(path, data)
             if bindings:
                 current.email = {**email, "scoped_folders": tuple(bindings)}
-            current.email["sync_enabled"] = mail is not None
+            current.email["sync_enabled"] = mail is not None and not background
             if mail is not None:
                 current.email["memory_scope"] = mail
-            report = _sync_and_record(current, history=tasks)
+            if not background:
+                mail_job.invalidate(current.home)
+            job = mail_job.enqueue(current) if background else None
+            report = _sync_and_record(current, history=tasks, trigger="setup")
+            if job:
+                report["initialization"] = job
+                report["outcome"] = "initialization_queued"
             report["settings"] = {"history_ai": history_ai, "incremental_ai": incremental_ai,
                                   "local_only_sources": sorted(k for k in sources if not allows(current, k))}
             return report
@@ -236,7 +313,7 @@ def setup_memory(sources, history_ai, incremental_ai, revision, mail=None):
         return {"status": "failed", "error_type": type(exc).__name__}
 
 
-def sync_now(*, include_outlook: bool = False) -> dict:
+def sync_now(*, include_outlook: bool = False, trigger="manual") -> dict:
     cfg, _ = load_local()
     try:
         with sync_lock(cfg.db_path):
@@ -247,7 +324,7 @@ def sync_now(*, include_outlook: bool = False) -> dict:
                 return {"status": "busy", "outcome": "not_started", "retry_after_ms": 3000}
             requested = include_outlook is True
             latest.email["sync_enabled"] = requested and bool(_outlook_access(latest.email))
-            result = _sync_and_record(latest)
+            result = _sync_and_record(latest, trigger=trigger)
             if requested and not _outlook_access(latest.email):
                 result["outlook"] = {"status": "disabled", "reason": "outlook_access_not_granted"}
             return result
@@ -255,13 +332,13 @@ def sync_now(*, include_outlook: bool = False) -> dict:
         return {"status": "busy", "outcome": "not_started", "retry_after_ms": 3000}
 
 
-def _sync_and_record(cfg, *, history=()):
+def _sync_and_record(cfg, *, history=(), trigger="manual"):
     from aimem.scheduler import refresh_local_index, sync
     from aimem.util import now_iso
     from sync_receipt import record
 
     # The caller holds the database lock through receipt commit.
-    report = {"status": "failed", "phase": "ingest", "started_at": now_iso()}
+    report = {"trigger": trigger, "status": "failed", "phase": "ingest", "started_at": now_iso()}
     try:
         mail_error = False
         if cfg.email.get("sync_enabled") and "memory_scope" in cfg.email:
@@ -563,7 +640,7 @@ def maybe_start_passive_sync(cfg, *, interval_hours: float | None = None,
         return False
 
     wait_s = (random.uniform(5.0, 15.0) if has_receipt else 0.0) if delay_s is None else max(0.0, float(delay_s))
-    fn = runner or (lambda: sync_now(include_outlook=False))
+    fn = runner or (lambda: sync_now(include_outlook=False, trigger="startup"))
 
     def _run():
         global _PASSIVE_SYNC_THREAD
@@ -601,7 +678,7 @@ class IdleSyncMonitor:
         self.cooldown_minutes = (_env_float("AIMEM_IDLE_SYNC_COOLDOWN_MINUTES", 30.0)
                                  if cooldown_minutes is None else float(cooldown_minutes))
         self.poll_seconds = max(0.01, float(poll_seconds))
-        self._runner = runner or (lambda: sync_now(include_outlook=False))
+        self._runner = runner or (lambda: sync_now(include_outlook=False, trigger="idle"))
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.last_idle_sync_mono: float | None = None
@@ -790,7 +867,7 @@ class LocalApi(Api):
         counts = self.store.counts()
         folders = self._outlook_folders()
         snap = preferences.load(self.cfg)
-        return {"counts": counts, "maintenance": read(self.conn), **runtime_freshness.freshness(self.conn), "plugin": {
+        return {"counts": counts, "maintenance": read(self.conn), "initialization": mail_job.status(self.cfg.home), **runtime_freshness.freshness(self.conn), "plugin": {
                 "configured": prepared, "sources": sorted(self.cfg.sources),
                 "outlook_sync": False, "outlook_sync_mode": "explicit_per_run",
                 "outlook_access": _outlook_access(self.cfg.email),
@@ -1076,7 +1153,7 @@ def admin_status() -> dict:
     home = cfg.home
     db_path = Path(cfg.db_path)
     status: dict = {
-        "ok": True, "version": "0.1.32", "home": str(home), "db": db_path.is_file(),
+        "ok": True, "version": "0.1.33", "initialization": mail_job.status(home), "home": str(home), "db": db_path.is_file(),
         "memories": {}, "active": 0, "candidates": 0, "evidence": 0,
         "embedded_active": 0, "embedding_model": "", "conflicts": 0,
         "last_success_at": None, "last_attempt_at": None, "last_error": None,
@@ -1134,7 +1211,9 @@ def admin_status() -> dict:
                     status["last_success_at"], status["last_attempt_at"], status["last_error"] = row
                     from sync_receipt import read
                     try:
-                        mail = (read(conn)["latest"] or {}).get("outlook")
+                        latest = read(conn)["latest"] or {}
+                        status["trigger"] = latest.get("trigger")
+                        mail = latest.get("last_mail") or latest.get("outlook")
                     except (ValueError, AttributeError, TypeError):
                         mail = None
                     if isinstance(mail, dict) and mail.get("status") != "disabled":
@@ -1276,6 +1355,8 @@ def admin_main(argv: list[str]) -> int:
     try:
         if action == "admin-status":
             payload = admin_status()
+        elif action == "admin-mail-job":
+            payload = {"ok": True, "initialization": mail_job.control(Config.load().home, json.loads(sys.stdin.read(512)))}
         elif action == "admin-set-llm":
             raw = sys.stdin.read(1_000_000)
             payload = admin_set_llm(json.loads(raw))
@@ -1305,7 +1386,7 @@ def create_server(api: LocalApi | None = None):
         "Call memory_graph(evidence_only=True) for multi-hop entity relations. "
         "For 设置本地记忆 use memory_options, then setup_memory once after explicit confirmation of "
         "sources, history_ai and incremental_ai. Never change LLM grants. After Outlook opt-in ask to reuse, pick locally or skip. "
-        "Only use setup_memory with mail.pick_count after explicit approval. Never use shell commands. "
+        "After approval use mail.pick=true for multi-selection. Explain finite automatic batches and pass mail.background=true for confirmed initialization. Never loop sync_now. Never use shell commands. "
         "For 立即同步 use sync_now without Outlook unless explicitly requested. "
         "Live Outlook mail is read only on explicit request, inside owner-configured folders."
     )
@@ -1321,18 +1402,16 @@ def create_server(api: LocalApi | None = None):
 
     @server.tool(name="setup_memory")
     def tool_setup(sources: list[str], history_ai: bool, incremental_ai: bool, revision: str,
-                   mail: dict | None = None) -> dict:
-        """Apply confirmed choices and sync once. Never changes model settings or model grants.
-        Use revision from memory_options, ask separately about history_ai and incremental_ai.
-        Omit mail to skip Outlook. Only after explicit mail confirmation pass an object with
-        either folders (subset of granted_folders) OR pick_count (integer 1-20 instead of folders
-        to open classic Outlook folder dialogs and locally confirm replacing all folder grants).
-        Ask how many folders to select, offer one by default. On cancellation or failure ask whether
-        to continue without mail. Do not reopen automatically. Also supply history, exclude (selected default_exclusions),
-        senders (exact names or addresses), keywords (subject substrings). All filters required.
-        history: {mode:recent_days,days:90 or 365}, {mode:interval,from:...,to:...},
-        {mode:absolute,from:...} or {mode:all,from:...}. Confirm the lower bound for all.
-        Use minute-aligned ISO timestamps with timezone. End is exclusive.
+                   mail: MailOptions | None = None) -> dict:
+        """Apply confirmed choices once. Use revision from memory_options. Ask separately about
+        history_ai and incremental_ai. Omit mail to skip Outlook. Never change model grants.
+        After explaining and confirming automatic finite batches use e.g.
+        mail={"pick":true,"background":true,"history":{"mode":"recent_days","days":90},
+              "exclude":[],"senders":[],"keywords":[]}. Use confirmed default_exclusions or edits,
+        exact sender names or addresses and subject substrings. All filters go INSIDE mail.
+        To reuse replace pick with folders (subset of granted_folders). Never ask for a count.
+        history supports positive days, interval with from/to, absolute or all with confirmed from.
+        Use minute-aligned ISO with timezone. End exclusive. A queued job needs no follow-up.
         Invalid scope stops setup. Offer to retry without mail. Never infer permission from history."""
         _record_mcp_activity()
         return setup_memory(sources, history_ai, incremental_ai, revision, mail)
@@ -1446,6 +1525,23 @@ def create_server(api: LocalApi | None = None):
     return server, api
 
 
+def _mail_loop(stop):
+    while not stop.wait(3):
+        try:
+            cfg, _ = load_local()
+            job = mail_job.status(cfg.home)
+            if job and job["state"] in mail_job.ACTIVE:
+                with sync_lock(cfg.db_path):
+                    latest, _ = load_local()
+                    if latest.db_path == cfg.db_path:
+                        mail_job.run_locked(latest, _sync_and_record, stop)
+        except SyncBusy:
+            continue
+        except Exception as exc:
+            print(f"aimem initialization: {type(exc).__name__}", file=sys.stderr)
+            stop.wait(30)
+
+
 def main():
     _ensure_utf8()
     server, api = create_server()
@@ -1453,9 +1549,14 @@ def main():
     maybe_start_passive_sync(api.cfg)
     monitor = IdleSyncMonitor()
     monitor.start()
+    stop = threading.Event()
+    worker = threading.Thread(target=_mail_loop, args=(stop,), name="aimem-mail", daemon=True)
+    worker.start()
     try:
         server.run()
     finally:
+        stop.set()
+        worker.join(timeout=5)
         monitor.stop(timeout=10.0)
         join_passive_sync(timeout=10.0)
         try:
@@ -1475,7 +1576,7 @@ if __name__ == "__main__":
 
         _ensure_utf8()
         raise SystemExit(documents_main(sys.argv[2:]))
-    if sys.argv[1:2] in (["admin-status"], ["admin-set-llm"]):
+    if sys.argv[1:2] in (["admin-status"], ["admin-set-llm"], ["admin-mail-job"]):
         raise SystemExit(admin_main(sys.argv[1:]))
     if sys.argv[1:2] == ["outlook"]:
         from argparse import ArgumentParser

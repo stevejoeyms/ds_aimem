@@ -195,7 +195,7 @@ def _ceiling_of(outcome, task, now):
 
 
 def run_batch(conn, outcome, backend, identities, *, scan, ingest, now,
-              budget=None, on_error=None):
+              budget=None, on_error=None, stop=None):
     """按任务顺序执行；每个窗口成功后立刻推进水位并提交。
 
     scan(folder, identity, window) -> (window, RecentEmailScan)
@@ -222,6 +222,10 @@ def run_batch(conn, outcome, backend, identities, *, scan, ingest, now,
     dense_bumped = set()
 
     for index, task in enumerate(outcome.tasks):
+        if stop and stop():
+            stats["deferred"] += len(outcome.tasks) - index
+            stats["aborted"] = "stop_requested"
+            break
         if stats['errors'] >= error_cap:
             stats['deferred'] += len(outcome.tasks) - index
             stats["aborted"] = "error_budget"
